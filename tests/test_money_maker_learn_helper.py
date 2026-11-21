@@ -89,15 +89,39 @@ class LearningHelperTests(unittest.TestCase):
             self.assertEqual(self.invoke('--legacy', '--config', str(self.autonomous)),
                              (1, None, 'config-conflicts-with-legacy'))
 
-    def test_malformed_defaults_do_not_fall_back_or_dispatch(self):
+    def test_malformed_defaults_do_not_fall_back(self):
         self.write_config(self.autonomous, collection={'enabled': True})
         with patch.object(autonomous_cli, 'coordinate') as autonomous, \
              patch.object(learn, 'run_session') as legacy:
             self.assertEqual(self.invoke(), (1, None, 'default-autonomous-config-must-be-offline'))
             self.write_config(self.continuous)
-            self.assertEqual(self.invoke(), (1, None, 'unexpected-default-cycle-config-version'))
+            self.assertEqual(self.invoke(), (1, None, 'learning-session-unavailable-or-invalid'))
             autonomous.assert_not_called()
             legacy.assert_not_called()
+
+    def test_default_continuous_accepts_0644_and_preserves_native_results(self):
+        self.write_config(self.continuous, learn.CONTINUOUS_VERSION, dataRoot=str(self.repo),
+                          storeRoot=str(self.store), inventoryPath='inventory.json',
+                          interpretations={})
+        self.continuous.chmod(0o644)
+        ready = {'source': 'synthetic', 'symbol': 'SPY', 'retention': {'policy': 'source-terms'},
+                 'csvPath': 'unused.csv', 'manifestPath': 'unused.json'}
+        inactive = {'source': 'fmp-eod', 'symbol': 'QQQ', 'retention': {
+            'policy': 'fmp-active-subscription-delete-within-30-days',
+            'subscriptionStatus': 'inactive', 'terminationDate': None},
+                    'csvPath': 'unused.csv', 'manifestPath': 'unused.json'}
+        for entries, status, exit_code in (([ready], 'complete', 0),
+                                           ([inactive], 'blocked', 1),
+                                           ([ready, inactive], 'partial', 1)):
+            with self.subTest(status=status):
+                (self.repo / 'inventory.json').write_text(json.dumps({
+                    'version': 'money-maker-learning-inventory.v1', 'datasets': entries}))
+                native = research_cycle_cli.coordinate(self.continuous, mode='status')
+                self.assertEqual(native['status'], status)
+                self.assertEqual(self.invoke('--status'), (exit_code, native, ''))
+        self.assertEqual(self.invoke('--config', str(self.continuous), '--status'),
+                         (1, None, 'unsafe-cycle-config-file'))
+        self.assertFalse(self.store.exists())
 
     def test_default_candidate_must_be_private_and_have_no_symlinks(self):
         self.write_config(self.autonomous)

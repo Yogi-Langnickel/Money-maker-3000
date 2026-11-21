@@ -27,10 +27,12 @@ a normal invocation also uses fixed-split learning. A malformed default config
 blocks automatic selection.
 
 The `continuous-research-config.v1` and `autonomous-profit-shadow.v1` versions
-each select their own coordinator. Config files must be owner-only regular files
-owned by the current user, with one link, no symlink components and at most
-128 KiB. The helper rejects duplicate keys, unsupported versions and unknown
-top-level fields before the coordinator validates the research inputs.
+each select their own coordinator. The helper requires explicit config files
+and the automatically discovered autonomous config to be owner-only regular
+files owned by the current user, with one link, no symlink components and at
+most 128 KiB. It checks the config schema before the coordinator validates
+research inputs. The fixed continuous config in `develop` uses the continuous
+coordinator's regular-file and schema checks.
 
 Use these commands to inspect the selected private configuration and replay its
 evidence offline.

@@ -86,19 +86,26 @@ def cycle_config_path(path):
 
 
 def default_cycle_config(repo):
-    for candidate, version in ((repo / CONTINUOUS_CONFIG, CONTINUOUS_VERSION),
-                               (ANCHOR / AUTONOMOUS_CONFIG, AUTONOMOUS_VERSION)):
-        path = cycle_config_path(candidate)
-        try:
-            path.lstat()
-        except FileNotFoundError:
-            continue
-        return path, version
-    return None, None
+    continuous = repo / CONTINUOUS_CONFIG
+    require(not continuous.is_symlink(), 'cycle-config-symlink-rejected')
+    if continuous.exists():
+        return continuous, CONTINUOUS_VERSION
+    autonomous = cycle_config_path(ANCHOR / AUTONOMOUS_CONFIG)
+    try:
+        autonomous.lstat()
+    except FileNotFoundError:
+        return None, None
+    return autonomous, AUTONOMOUS_VERSION
 
 
 def configured_cycle(path, *, mode, allow_synthetic=False, expected_default_version=None):
     """Route only reviewed config versions; coordinators own domain validation."""
+    require(mode in ('status', 'replay', 'cycle'), 'conflicting-learning-modes')
+    if expected_default_version == CONTINUOUS_VERSION:
+        # The fixed develop-local path uses the continuous coordinator's existing file contract.
+        coordinator = importlib.import_module(CONFIG_ROUTES[CONTINUOUS_VERSION][0])
+        return coordinator.coordinate(path, mode=mode, allow_synthetic=allow_synthetic)
+
     path = cycle_config_path(path)
     config = read_json(path, private=True)
     version = config.get('version')
@@ -107,12 +114,10 @@ def configured_cycle(path, *, mode, allow_synthetic=False, expected_default_vers
     module, required, optional = CONFIG_ROUTES[version]
     require(required <= set(config) <= required | optional, 'invalid-cycle-config-schema')
     options = {'mode': mode, 'allow_synthetic': allow_synthetic}
-    if expected_default_version is not None:
-        require(version == expected_default_version, 'unexpected-default-cycle-config-version')
-        if version == AUTONOMOUS_VERSION:
-            require(config.get('collection') is None, 'default-autonomous-config-must-be-offline')
-            options['offline_only'] = True
-    require(mode in ('status', 'replay', 'cycle'), 'conflicting-learning-modes')
+    if expected_default_version == AUTONOMOUS_VERSION:
+        require(version == AUTONOMOUS_VERSION, 'unexpected-default-cycle-config-version')
+        require(config.get('collection') is None, 'default-autonomous-config-must-be-offline')
+        options['offline_only'] = True
     coordinator = importlib.import_module(module)
     return coordinator.coordinate(path, **options)
 
