@@ -1,5 +1,9 @@
 # Separate read-only feed collection
 
+The [eToro daily candle readiness report](etoro-daily-readiness.md) documents
+the paginated Data route, bid and ask retention, and offline verification. The
+legacy `OneDay` collector keeps its existing command and store format.
+
 ## Standing eToro customer authorization (2026-10-03)
 
 The account holder explicitly confirms all necessary rights to store/retain market
