@@ -1,16 +1,21 @@
 """Synthetic daily Data contract and interrupted collection coverage."""
 from copy import deepcopy
 import hashlib
+import http.client
+import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.parse import parse_qsl, urlsplit
 
 from money_maker_3000 import autonomous_cli as C, autonomous_research as A
 from money_maker_3000 import etoro_daily as D, feed_collection as F
+from money_maker_3000.economic_portfolio import EconomicError
 
 from test_feed_collection import MAPPING, MEANING
 
@@ -58,6 +63,21 @@ class DataReader:
         return {"instrumentId": 1, "symbol": "SPY/USD", "interval": "1d", "side": side,
                 "window": {key: query[key] for key in ("from", "to")}, "results": values,
                 "pagination": {"limit": D.PAGE_LIMIT, "hasNext": not last, "nextCursor": None if last else "opaque=="}}
+
+
+def framed_response(body, framing):
+    class WireSocket:
+        def makefile(self, *args):
+            return io.BytesIO(b"HTTP/1.1 200 OK\r\n" + framing + b"\r\n" + body)
+
+    response = http.client.HTTPResponse(WireSocket())
+    response.begin()
+    return response
+
+
+def assign_receipt_digest(receipt):
+    digest = hashlib.sha256(F._canonical(receipt)).hexdigest()
+    return D._filename(receipt, digest), digest, receipt
 
 
 class DailyCollectionTests(unittest.TestCase):
@@ -189,6 +209,128 @@ class DailyCollectionTests(unittest.TestCase):
         after.write_bytes(F._canonical(tampered))
         with self.assertRaisesRegex(F.CollectionError, "daily-receipt-chain-mismatch"):
             C.coordinate(restored_cfg, mode="replay")
+
+    def test_truncated_http_body_retries_the_same_page_without_publishing_partial_data(self):
+        before = self.collect(DataReader())
+        profile = self.root / "profile"
+        A.write_once(profile, b"ETORO_API_KEY=mock\nETORO_USER_KEY=mock\n")
+        reader = F.EtoroReader(profile, daily=True)
+        source = DataReader(bid_first=55)
+        ask_attempts = []
+
+        def open_request(request, *, timeout):
+            url = urlsplit(request.full_url)
+            query = dict(parse_qsl(url.query)) or None
+            if query:
+                query["limit"] = int(query["limit"])
+            body = F._canonical(source.get(url.path, query))
+            declared = len(body)
+            if query and query["side"] == "ask" and "cursor" in query:
+                ask_attempts.append(request.full_url)
+                declared += 2
+            return framed_response(body, f"Content-Length: {declared}\r\n".encode())
+
+        with patch.object(reader._opener, "open", side_effect=open_request), patch.object(D.clock, "sleep"):
+            with self.assertRaisesRegex(F.CollectionError, "^provider-transport-failure$"):
+                self.collect(reader)
+        self.assertEqual(len(ask_attempts), 3)
+        self.assertEqual(len(set(ask_attempts)), 1)
+        self.assertEqual(self.journal()[1], before["datasetSha256"])
+        self.assertEqual(len(D.read_journal(self.collector, "SPY")), 1)
+
+    def test_chunked_eof_and_oversized_framing_are_controlled(self):
+        profile = self.root / "profile"
+        A.write_once(profile, b"ETORO_API_KEY=mock\nETORO_USER_KEY=mock\n")
+        reader = F.EtoroReader(profile, daily=True)
+        url = "/data/instruments/1/candles/coverage"
+        with patch.object(D.clock, "sleep"):
+            for framing, body, reason in (
+                (b"Transfer-Encoding: chunked\r\n", b"2\r\n{}\r\n", "provider-transport-failure"),
+                (b"Content-Length: 2\r\nContent-Length: 9\r\n", b"{}", "provider-transport-failure"),
+                (f"Content-Length: {F.HTTP_RESPONSE_BODY_CAP + 1}\r\n".encode(), b"{}", "response-too-large"),
+            ):
+                with self.subTest(framing=framing):
+                    response = framed_response(body, framing)
+                    with patch.object(reader._opener, "open", return_value=response):
+                        with self.assertRaisesRegex(F.CollectionError, f"^{reason}$"):
+                            reader.get(url)
+
+    def test_read_only_daily_fifo_lock_fails_without_blocking(self):
+        self.collect(DataReader())
+        config = self.config("offline.json")
+        lockfile = self.collector / ".collector.lock"
+        lockfile.unlink()
+        os.mkfifo(lockfile, mode=0o600)
+        result = subprocess.run(
+            [sys.executable, "-m", "money_maker_3000.cli", "autonomous-status", "--config", str(config)],
+            capture_output=True, text=True, check=False, timeout=5,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr.strip(), "snapshot-unsafe-external-lock")
+
+    def test_rehashed_journal_cannot_forget_a_prior_window(self):
+        self.collect(DataReader())
+        self.collect(DataReader(empty=True))
+        first, second = D.read_journal(self.collector, "SPY")
+        receipt = second[2]
+        self.assertIsNotNone(receipt["window"])
+        receipt["window"] = None
+        with self.assertRaisesRegex(F.CollectionError, "daily-refresh-range-narrowed-use-separate-store"):
+            D.verify_journal([first, assign_receipt_digest(receipt)], "SPY")
+
+    def test_snapshot_preflight_rejects_corrupt_ask_or_inactive_rights_before_writing(self):
+        self.collect(DataReader())
+        config = self.config("offline.json")
+        C.coordinate(config)
+        snapshots = self.root / "snapshots"
+        snap = C.coordinate(config, mode="snapshot", snapshot_path=snapshots)
+        original = snapshots / (snap["sha256"] + ".json")
+        destination = self.root / "restore"
+
+        for defect, reason in (
+            ("ask-invalid-file-hash", "daily-receipt-chain-mismatch"),
+            ("ask-rehashed", "replay-daily-receipt-missing"),
+            ("inactive-retention", "snapshot-invalid-daily-collector-binding"),
+        ):
+            with self.subTest(defect=defect):
+                modified = json.loads(original.read_bytes())
+                item = next(item for item in modified["files"] if item["family"] == "collector")
+                receipt = item["payload"]
+                if defect == "inactive-retention":
+                    receipt["retention"]["activeCustomer"] = False
+                else:
+                    receipt["series"]["ask"][0]["volume"] = "7"
+                if defect != "ask-invalid-file-hash":
+                    item["name"], item["sha256"], _ = assign_receipt_digest(receipt)
+                modified.pop("sha256")
+                modified["sha256"] = hashlib.sha256(F._canonical(modified)).hexdigest()
+                invalid = self.root / (defect + ".json")
+                A.write_once(invalid, F._canonical(modified))
+                with self.assertRaisesRegex((F.CollectionError, EconomicError), reason):
+                    C.coordinate(config, mode="restore", snapshot_path=invalid, restore_root=destination)
+                self.assertFalse(destination.exists())
+
+        self.assertEqual(C.coordinate(config, mode="restore", snapshot_path=original,
+                                      restore_root=destination)["status"], "restored-and-replayed")
+
+    def test_status_rejects_rehashed_ask_only_and_deleted_receipts(self):
+        self.collect(DataReader())
+        config = self.config("offline.json")
+        C.coordinate(config)
+        self.assertEqual(C.coordinate(config, mode="status")["softwareHealth"], "healthy")
+        path = next(self.collector.glob("SPY-daily-*.json"))
+        receipt = json.loads(path.read_bytes())
+        path.unlink()
+        for mutate in (False, True):
+            with self.subTest(rehashed=mutate):
+                if mutate:
+                    receipt["series"]["ask"][0]["volume"] = "7"
+                    replacement, digest, _ = assign_receipt_digest(receipt)
+                    A.write_once(self.collector / replacement, F._canonical(receipt))
+                    self.assertEqual(self.journal()[1], digest)
+                with self.assertRaisesRegex(EconomicError, "replay-daily-receipt-missing"):
+                    C.coordinate(config, mode="status")
 
     def test_legacy_reader_cannot_issue_new_data_requests(self):
         profile = self.root / "profile"

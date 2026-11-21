@@ -9,7 +9,7 @@ import os
 import stat
 
 from . import autonomous_research as A, shadow_portfolio as H, signal_toolkit as S, learning as L
-from .economic_portfolio import require, validate_policy
+from .economic_portfolio import EconomicError, require, validate_policy
 
 
 class PrefixView:
@@ -28,12 +28,9 @@ def semantic_replay(store, *, collector_root=None):
     with store.locked(read_only=True):
         records = store.records()
         result = _replay(records)
-        if _daily_input_digests(records):
-            require(collector_root is not None, 'replay-daily-collector-required')
-            root = A.private_directory(collector_root)
-            with external_lock(root, '.collector.lock'):
-                daily = _daily_journals(root, store.retention)
-                result['collectorVersionsVerified'] = _verify_daily_inputs(records, daily)
+        verified = _verify_retained_daily_inputs(records, collector_root, store.retention)
+        if verified:
+            result['collectorVersionsVerified'] = verified
         return result
 
 
@@ -180,7 +177,10 @@ def _replay(records):
 
 @contextmanager
 def external_lock(root, name):
-    fd = os.open(root/name, os.O_RDONLY|os.O_NOFOLLOW)
+    try:
+        fd = os.open(root/name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        raise EconomicError('snapshot-unavailable-external-lock') from None
     try:
         info = os.fstat(fd)
         require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.geteuid()
@@ -216,9 +216,24 @@ def _verify_daily_inputs(records, daily):
     for record in records:
         if record['kind'] == 'input' and 'collectorVersionSha256' in record['payload']:
             payload = record['payload']
-            require(payload['packet'] == D.packet(daily[payload['collectorVersionSha256']]),
+            require(payload.get('sha256') == S.digest(payload['packet'])
+                    and payload['packet'] == D.packet(daily[payload['collectorVersionSha256']]),
                     'replay-daily-packet-projection-mismatch')
     return len(expected)
+
+
+def _verify_retained_daily_inputs(records, collector_root, retention):
+    if not _daily_input_digests(records):
+        return 0
+    require(collector_root is not None, 'replay-daily-collector-required')
+    root = A.private_directory(collector_root)
+    with external_lock(root, '.collector.lock'):
+        return _verify_daily_inputs(records, _daily_journals(root, retention))
+
+
+def verify_daily_links(store, collector_root):
+    with store.locked(read_only=True):
+        _verify_retained_daily_inputs(store.records(), collector_root, store.retention)
 
 
 def latest_daily(root, symbol):
@@ -312,6 +327,64 @@ def snapshot(store, destination, *, collector_root=None, legacy_root=None, profi
     return {'status':'snapshotted','sha256':identity,'fileCount':len(files),'eventHead':payload['eventHead'],'extensions':extensions}
 
 
+def _verify_daily_collector(collector, source, retention, records):
+    from . import etoro_daily as D, feed_collection as F
+
+    journals = {}
+    for name, item in collector.items():
+        value = item['payload']
+        if value.get('schemaVersion') != D.SCHEMA:
+            require('-daily-' not in name, 'snapshot-invalid-daily-collector-binding')
+            continue
+        symbol = value.get('symbol')
+        require(source == 'etoro' and isinstance(symbol, str) and symbol in F.SYMBOLS
+                and value.get('retention') == retention, 'snapshot-invalid-daily-collector-binding')
+        journals.setdefault(symbol, []).append((name, item.get('sha256'), value))
+    daily = {}
+    for symbol, entries in journals.items():
+        require(not any(name.startswith(symbol + '-') and '-daily-' not in name for name in collector),
+                'snapshot-competing-collector-versions')
+        D.verify_journal(entries, symbol)
+        daily.update((digest, receipt) for _, digest, receipt in entries)
+    _verify_daily_inputs(records, daily)
+
+
+def _preflight_daily_restore(document, source, retention):
+    from . import etoro_daily as D
+
+    collector = {}
+    autonomous = []
+    require(type(document['files']) is list, 'restore-unsafe-file-entry')
+    for item in document['files']:
+        require(type(item) is dict and type(item.get('payload')) is dict, 'restore-unsafe-file-entry')
+        if item.get('family') == 'collector':
+            name = item.get('name')
+            require(type(name) is str and name not in collector, 'restore-unsafe-file-entry')
+            collector[name] = item
+        elif item.get('family') == 'autonomous':
+            autonomous.append(item)
+    records = [item['payload'] for item in autonomous]
+    has_daily = any(item['payload'].get('schemaVersion') == D.SCHEMA or '-daily-' in name
+                    for name, item in collector.items())
+    has_links = any(record.get('kind') == 'input' and isinstance(record.get('payload'), dict)
+                    and 'collectorVersionSha256' in record['payload'] for record in records)
+    if not has_daily and not has_links:
+        return
+    previous = None
+    for sequence, item in enumerate(sorted(autonomous, key=lambda item: str(item.get('name')))):
+        record = item['payload']
+        require(set(record) == {'sequence', 'previous', 'createdAt', 'kind', 'payload', 'id'}
+                and type(record['payload']) is dict and type(record['sequence']) is int
+                and record['sequence'] == sequence and item.get('name') == f'event-{sequence:08d}.json'
+                and record['previous'] == previous and record['kind'] in A.KINDS
+                and item.get('sha256') == S.digest(record)
+                and record['id'] == S.digest({key: value for key, value in record.items() if key != 'id'}),
+                'restore-invalid-daily-autonomous-journal')
+        previous = record['id']
+    require(previous == document['eventHead'], 'restore-head-mismatch')
+    _verify_daily_collector(collector, source, retention, records)
+
+
 def restore(snapshot_path, destination, *, source, retention):
     A.R.retention_check(source,retention)
     document=L._json(L._read(snapshot_path,128*1024*1024))
@@ -319,6 +392,7 @@ def restore(snapshot_path, destination, *, source, retention):
             and document['version']=='autonomous-snapshot.v1' and document['source']==source
             and document['sha256']==S.digest({key:value for key,value in document.items() if key!='sha256'}), 'restore-snapshot-integrity')
     A.R.retention_check(source,document['retention'])
+    _preflight_daily_restore(document, source, retention)
     root=A.private_directory(destination,create=True)
     # Retry is allowed only for an exact interrupted restore of this snapshot.
     marker=root/'.restore.json'; binding={'snapshotSha256':document['sha256']}
@@ -367,19 +441,16 @@ def _verify_external_graph(files,source,retention,autonomous_records,restored_ro
             packet=record['payload']['packet']
             if packet['observations']:
                 candidate_histories.append(A.bars(packet))
-    daily = {}
+    _verify_daily_collector(collector, source, retention, autonomous_records)
     if collector:
         from . import etoro_daily as D, feed_collection as F
-        journals = {symbol: [] for symbol in F.SYMBOLS}
         from .market_history import Bar
         for name,item in collector.items():
             value=item['payload']
             require(value.get('source')==source=='etoro','snapshot-collector-source-mismatch')
             if value.get('schemaVersion') == D.SCHEMA:
-                require(value.get('symbol') in journals and value.get('retention') == retention,
-                        'snapshot-invalid-daily-collector-binding')
-                journals[value['symbol']].append((name, item['sha256'], value))
-            elif value.get('schemaVersion')=='market-observations.v2':
+                continue
+            if value.get('schemaVersion')=='market-observations.v2':
                 require(name==value['symbol']+'-'+item['sha256']+'.json','snapshot-collector-version-identity')
                 F.check_retention(value['retention'],A.now());F.validate_interpretation(value['interpretation'],value['symbol'])
                 observations=F.validate_observations(value['observations'])
@@ -397,13 +468,6 @@ def _verify_external_graph(files,source,retention,autonomous_records,restored_ro
                     require(set(evidence)=={'date','observationTimestamp','retrievedAt','source'} and evidence['date']==date
                             and evidence['source']==source and evidence['retrievedAt']==value['retrievedAt']
                             and any(row['date']==date and row['timestamp']==evidence['observationTimestamp'] for row in target['observations']), 'snapshot-restoration-evidence-mismatch')
-        for symbol, entries in journals.items():
-            if entries:
-                require(not any(name.startswith(symbol + '-') and '-daily-' not in name for name in collector),
-                        'snapshot-competing-collector-versions')
-                D.verify_journal(entries, symbol)
-                daily.update((digest, receipt) for _, digest, receipt in entries)
-    _verify_daily_inputs(autonomous_records, daily)
     legacy=[item['payload'] for item in files if item['family']=='legacy']
     if legacy:
         from . import forward_evaluation as F

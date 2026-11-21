@@ -396,8 +396,8 @@ def verify_journal(entries, symbol, *, now=None):
 
 
 def _check_scope(current, previous):
-    if current is not None and previous is not None:
-        _require(_instant(current["from"]) <= _instant(previous["from"])
+    if previous is not None:
+        _require(current is not None and _instant(current["from"]) <= _instant(previous["from"])
                  and _instant(current["to"]) >= _instant(previous["to"]),
                  "daily-refresh-range-narrowed-use-separate-store")
 
@@ -416,7 +416,11 @@ def read_journal(root, symbol):
 
 def collect(reader, *, mapping, interpretation, retention, root, started_at, bounds=None):
     """Publish only after both sides and both coverage reads have completed."""
+    F.check_retention(retention, started_at)
+    F.check_retention(retention, _now())
     symbol, instrument_id = mapping["symbol"], mapping["instrumentId"]
+    F.validate_interpretation(interpretation, symbol)
+    _require(interpretation["instrumentMapping"] == mapping, "resolved-instrument-differs-from-reviewed-mapping")
     root = Path(root).absolute()
     _require(root.resolve() == root, "daily-unsafe-store-path")
     path = f"/data/instruments/{instrument_id}/candles"

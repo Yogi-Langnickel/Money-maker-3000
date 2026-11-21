@@ -92,6 +92,8 @@ def coordinate(config_path=None, *, mode='cycle', allow_synthetic=False, snapsho
         require(snapshot_path is not None,'autonomous-snapshot-destination-required')
         return V.snapshot(store,snapshot_path,collector_root=config['collectorRoot'],legacy_root=config['legacyRoot'],profit_root=config['profitRoot'])
     if mode=='status':
+        if config['source'] == 'etoro':
+            V.verify_daily_links(store, config['collectorRoot'])
         result = A.status(store, packet)
         if daily_receipt is not None:
             result['dailyCollection'] = D.summary(*daily_receipt)
@@ -149,10 +151,12 @@ def coordinate(config_path=None, *, mode='cycle', allow_synthetic=False, snapsho
 
 
 def latest_collector(root, symbol):
-    from . import feed_collection as F
     require(symbol in ('SPY','QQQ','VAS'), 'autonomous-invalid-collector-symbol')
     root=A.private_directory(root)
-    with F._store_lock(root):
+    if not (root/'.collector.lock').exists():
+        require(not any(root.glob(symbol+'-retrieval-*.json')), 'autonomous-collector-lock-required')
+        return None,None
+    with V.external_lock(root, '.collector.lock'):
         reports=sorted(root.glob(symbol+'-retrieval-*.json'))
         if not reports:
             return None,None

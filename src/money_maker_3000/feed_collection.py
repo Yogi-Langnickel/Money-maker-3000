@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 import fcntl
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -30,6 +31,7 @@ DOCS_URL = "https://api-portal.etoro.com/api-reference/market-data/get-instrumen
 SYMBOLS = {"SPY": ("SPY", "USD", ("spdr", "s&p")), "QQQ": ("QQQ", "USD", ("invesco", "qqq")), "VAS": ("VAS.ASX", "AUD", ("vanguard", "australian"))}
 PRICE_FIELDS = ("open", "high", "low", "close", "volume")
 HTTP_ERROR_BODY_CAP = 16 * 1024
+HTTP_RESPONSE_BODY_CAP = 4 * 1024 * 1024
 ETORO_USER_AGENT = "personal-research-client/1.0"
 _CLOUDFLARE_BROWSER_SIGNATURE_TITLE = "Error 1010: Access denied"
 _CLOUDFLARE_BROWSER_SIGNATURE_DETAIL = "The site owner has blocked access based on your browser's signature."
@@ -304,6 +306,32 @@ def _close_http_error(error: urllib.error.HTTPError) -> None:
         pass
 
 
+def _response_body(response):
+    expected = None
+    if not getattr(response, "chunked", False):
+        headers = response.headers
+        get_all = getattr(headers, "get_all", None)
+        length = headers.get("Content-Length")
+        lengths = get_all("Content-Length", []) if get_all is not None else ([] if length is None else [length])
+        if lengths:
+            length = length.strip(" \t") if isinstance(length, str) else ""
+            if len(lengths) != 1 or not re.fullmatch(r"[0-9]+", length):
+                raise CollectionError("provider-transport-failure")
+            significant = length.lstrip("0") or "0"
+            if len(significant) > len(str(HTTP_RESPONSE_BODY_CAP)):
+                raise CollectionError("response-too-large")
+            expected = int(significant)
+            if expected > HTTP_RESPONSE_BODY_CAP:
+                raise CollectionError("response-too-large")
+    data = response.read(HTTP_RESPONSE_BODY_CAP + 1)
+    if len(data) > HTTP_RESPONSE_BODY_CAP:
+        raise CollectionError("response-too-large")
+    # HTTPResponse.read(n) can return valid, short JSON at a premature EOF.
+    if expected is not None and len(data) != expected:
+        raise CollectionError("provider-transport-failure")
+    return data
+
+
 class EtoroReader:
     """GET-only exact endpoint allowlist; credentials never exposed in repr/output."""
     def __init__(self, profile: Path, *, ca_file: str | None = None, daily=False):
@@ -386,12 +414,9 @@ class EtoroReader:
         self.request_count += 1
         try:
             with self._opener.open(urllib.request.Request(url, headers=headers, method="GET"), timeout=20) as response:
-                data = response.read(4 * 1024 * 1024 + 1)
                 if response.headers.get("RateLimit-Remaining") == "0":
                     self._stopped = True
-                if len(data) > 4 * 1024 * 1024:
-                    raise CollectionError("response-too-large")
-                result = _json(data)
+                result = _json(_response_body(response))
                 if not isinstance(result, dict):
                     raise CollectionError("invalid-response-shape")
                 return result
@@ -409,7 +434,7 @@ class EtoroReader:
             if status in (401, 403, 429):
                 self._stopped = True
             raise CollectionError(code) from None
-        except (urllib.error.URLError, OSError, TimeoutError):
+        except (urllib.error.URLError, OSError, TimeoutError, http.client.IncompleteRead):
             raise CollectionError("provider-transport-failure") from None
 
 
