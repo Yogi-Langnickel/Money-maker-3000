@@ -16,9 +16,24 @@ from pathlib import Path
 ANCHOR = Path('/Users/yogi/Coding/projects/Money-maker-3000')
 DATA_ROOT = Path('data/private/market-history')
 INVENTORY = 'learning-inventory.json'
+CONTINUOUS_CONFIG = DATA_ROOT / 'continuous-research-config.json'
+AUTONOMOUS_CONFIG = Path('.local/autonomous-profit-shadow-v1/offline-config.json')
+CONTINUOUS_VERSION = 'continuous-research-config.v1'
+AUTONOMOUS_VERSION = 'autonomous-profit-shadow.v1'
 STORE_ROOT = Path('.local/learning/skill-sessions')
 STRATEGIES = ('volatility-band-accumulator', 'slow-trend-allocation')
 VERSION = 'money-maker-learning-session.v1'
+CONFIG_ROUTES = {
+    CONTINUOUS_VERSION: (
+        'money_maker_3000.research_cycle_cli',
+        {'version', 'dataRoot', 'storeRoot', 'inventoryPath', 'interpretations',
+         'existingModels', 'availability', 'collection', 'portability'}, set()),
+    AUTONOMOUS_VERSION: (
+        'money_maker_3000.autonomous_cli',
+        {'version', 'source', 'retention', 'storeRoot', 'packetPath',
+         'collectorVersionPath', 'collectorRoot', 'legacyRoot', 'profitRoot'},
+        {'collection', 'symbol'}),
+}
 
 
 class SessionError(ValueError):
@@ -38,7 +53,7 @@ def digest(value):
     return hashlib.sha256(canonical(value)).hexdigest()
 
 
-def read_json(path):
+def read_json(path, *, private=False):
     def pairs(items):
         result = {}
         for key, value in items:
@@ -49,11 +64,70 @@ def read_json(path):
     with os.fdopen(fd, 'rb') as handle:
         info = os.fstat(handle.fileno())
         require(stat.S_ISREG(info.st_mode) and info.st_size <= 131072, 'unsafe-json-input')
+        if private:
+            require(info.st_uid == os.geteuid() and info.st_nlink == 1
+                    and stat.S_IMODE(info.st_mode) & 0o077 == 0,
+                    'unsafe-cycle-config-file')
         raw = handle.read(131073)
         require(len(raw) <= 131072, 'unsafe-json-input')
     result = json.loads(raw, object_pairs_hook=pairs, parse_constant=lambda _: require(False))
     require(type(result) is dict)
     return result
+
+
+def cycle_config_path(path):
+    require(type(path) is str or isinstance(path, Path), 'invalid-cycle-config-path')
+    require(str(path) and '..' not in Path(path).parts, 'invalid-cycle-config-path')
+    path = Path(path).absolute()
+    # Check every component before reading, rather than resolving away symlinks.
+    for component in (*reversed(path.parents), path):
+        require(not component.is_symlink(), 'cycle-config-symlink-rejected')
+    return path
+
+
+def default_cycle_config(repo):
+    for candidate, version in ((repo / CONTINUOUS_CONFIG, CONTINUOUS_VERSION),
+                               (ANCHOR / AUTONOMOUS_CONFIG, AUTONOMOUS_VERSION)):
+        path = cycle_config_path(candidate)
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        return path, version
+    return None, None
+
+
+def configured_cycle(path, *, mode, allow_synthetic=False, expected_default_version=None):
+    """Route only reviewed config versions; coordinators own domain validation."""
+    path = cycle_config_path(path)
+    config = read_json(path, private=True)
+    version = config.get('version')
+    require(type(version) is str and version in CONFIG_ROUTES,
+            'unsupported-cycle-config-version')
+    module, required, optional = CONFIG_ROUTES[version]
+    require(required <= set(config) <= required | optional, 'invalid-cycle-config-schema')
+    options = {'mode': mode, 'allow_synthetic': allow_synthetic}
+    if expected_default_version is not None:
+        require(version == expected_default_version, 'unexpected-default-cycle-config-version')
+        if version == AUTONOMOUS_VERSION:
+            require(config.get('collection') is None, 'default-autonomous-config-must-be-offline')
+            options['offline_only'] = True
+    require(mode in ('status', 'replay', 'cycle'), 'conflicting-learning-modes')
+    coordinator = importlib.import_module(module)
+    return coordinator.coordinate(path, **options)
+
+
+def result_exit_code(result, *, mode):
+    require(type(result) is dict, 'invalid-learning-coordinator-result')
+    if result.get('researchEligibility') in ('ineligible', 'blocked'):
+        return 1
+    status = result.get('status')
+    if status is not None:
+        return 0 if status in ('complete', 'completed', 'cycle-complete', 'replay', 'matched') else 1
+    # Autonomous status has no generic status key. Healthy software alone does
+    # not imply qualified inputs; matched replay is an integrity result only.
+    return 0 if (mode == 'status' and result.get('softwareHealth') == 'healthy'
+                 and result.get('researchEligibility') == 'eligible') else 1
 
 
 def write_json(path, value):
@@ -237,22 +311,27 @@ def main():
     parser.add_argument('--status',action='store_true',help='read configured cycle status only')
     parser.add_argument('--replay',action='store_true',help='offline configured cycle integrity replay')
     parser.add_argument('--legacy',action='store_true',help='preserve original fixed split learning replay')
+    parser.add_argument('--config',help='explicit private continuous-research or autonomous config path')
     args = parser.parse_args()
     try:
         require(not (args.status and args.replay), 'conflicting-learning-modes')
+        require(not (args.config is not None and args.legacy), 'config-conflicts-with-legacy')
         repo = discover_repository()
         sys.path.insert(0, str(repo / 'src'))
-        learning = importlib.import_module('money_maker_3000.learning')
-        cycle_config = repo / 'data/private/market-history/continuous-research-config.json'
-        require(not cycle_config.is_symlink(), 'cycle-config-symlink-rejected')
-        if cycle_config.exists() and not args.legacy:
-            coordinator = importlib.import_module('money_maker_3000.research_cycle_cli')
-            result = coordinator.coordinate(cycle_config,mode='status' if args.status else 'replay' if args.replay else 'cycle',allow_synthetic=args.allow_synthetic_smoke)
+        mode = 'status' if args.status else 'replay' if args.replay else 'cycle'
+        config, default_version = args.config, None
+        if config is None and not args.legacy:
+            config, default_version = default_cycle_config(repo)
+        if config is not None:
+            result = configured_cycle(config, mode=mode, allow_synthetic=args.allow_synthetic_smoke,
+                                      expected_default_version=default_version)
         else:
             require(not (args.status or args.replay), 'configured-cycle-required-for-mode')
+            learning = importlib.import_module('money_maker_3000.learning')
             result = run_session(repo, learning, allow_synthetic=args.allow_synthetic_smoke)
+        code = result_exit_code(result, mode=mode)
         print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))
-        return 1 if result['status'] in ('blocked', 'partial') else 0
+        return code
     except Exception as exc:
         # Never emit input values, parser messages, tracebacks, or private paths.
         message = str(exc) if type(exc) is SessionError else 'learning-session-unavailable-or-invalid'

@@ -11,22 +11,63 @@ Run the helper instead of assembling training commands:
 python3.13 /Users/yogi/.codex/skills/money-maker-learn/scripts/learn.py
 ```
 
-When `data/private/market-history/continuous-research-config.json` exists, the
-helper runs the tracked coordinator: refresh only its explicitly configured,
-rights-approved read-only collector; validate local histories; score matured
-predictions; run eligible bounded research; save new predictions; report status.
-An unavailable source remains explicit while eligible local sources continue.
-Use `--status` for read-only status, `--replay` for offline integrity replay of the
-configured cycle, or `--legacy` for the original verified fixed-split workflow.
-Configured replay verifies immutable records and fitted-model contracts; it does
-not recompute historical metrics. The legacy replay retains its existing checks.
-Never manufacture eToro data or a rights exception. Its current terms gate must
-pass before credential access or retained/model use.
+The helper imports the unique clean `develop` checkout discovered from
+`/Users/yogi/Coding/projects/Money-maker-3000`. It selects configuration in
+this order.
 
-The helper discovers the unique clean `develop` worktree from
-`/Users/yogi/Coding/projects/Money-maker-3000`, reads its approved local inventory,
-and, when no cycle is configured, trains both supported strategy-state probability models where sample minimums
-permit. It uses observed-attested data by default, a fixed five-observed-bar label
+1. An explicit `--config /absolute/path/to/private-config.json`.
+1. `data/private/market-history/continuous-research-config.json` in that
+   `develop` checkout.
+1. `.local/autonomous-profit-shadow-v1/offline-config.json` in the primary
+   project checkout. This default requires an autonomous config with collection
+   disabled.
+
+Use `--legacy` on its own to select fixed-split learning. With no configuration,
+a normal invocation also uses fixed-split learning. A malformed default config
+blocks automatic selection.
+
+The `continuous-research-config.v1` and `autonomous-profit-shadow.v1` versions
+each select their own coordinator. Config files must be owner-only regular files
+owned by the current user, with one link, no symlink components and at most
+128 KiB. The helper rejects duplicate keys, unsupported versions and unknown
+top-level fields before the coordinator validates the research inputs.
+
+Use these commands to inspect the selected private configuration and replay its
+evidence offline.
+
+```sh
+python3.13 /Users/yogi/.codex/skills/money-maker-learn/scripts/learn.py --status
+python3.13 /Users/yogi/.codex/skills/money-maker-learn/scripts/learn.py --replay
+```
+
+Status and replay run without collection or credential access. A cycle can
+write research evidence and use a previously authorized read-only collector when
+the selected configuration enables it. The automatically discovered autonomous
+config runs offline using its original private inputs and stores. The
+coordinator checks source rights, candle meaning and eligibility before
+research. The helper emits result JSON and returns exit 1 for an ineligible or
+blocked result. A matched integrity replay exits 0. Interpret research eligibility
+and economic evidence using their own fields.
+
+Configured replay verifies immutable record digests and recomputes frozen
+results against the original dataset version. It creates no records and
+selects no successor.
+Never manufacture eToro data or a rights exception. Follow the current
+repository's collector policy and `docs/feed-collection.md` customer-attestation policy
+before credential access or retained/model use. The 2026-10-03 customer
+attestation permits necessary private retention and private strategy/model work
+while customer status is active; active status is operator-attested, not
+automatically verified. Preserve that scoped evidence separately from written
+provider terms. eToro support says the Public API specification is silent on
+retention/model-use permissions: silence neither grants nor denies rights and
+does not invalidate separately recorded authority. Currency, session, price
+basis and adjustment requirements still gate interpretation and eligible
+research; resolved type or ISO timestamps do not supply those facts. This
+clarification adds no collection, account-read, redistribution or trading grant.
+
+Fixed-split learning reads the approved inventory in the clean `develop`
+checkout and trains both supported strategy-state probability models where
+sample minimums permit. It uses observed-attested data by default, a fixed five-observed-bar label
 horizon, and chronological 60%/20%/20% split cutoffs chosen before scoring. Labels
 crossing split boundaries are purged by the underlying pipeline.
 
@@ -37,8 +78,10 @@ Git publication, another provider, account activity, or strategy-code changes.
 
 ## Inputs and repeat sessions
 
-The inventory is `data/private/market-history/learning-inventory.json` in that
-worktree. Its exact structure is:
+The legacy/default inventory is
+`data/private/market-history/learning-inventory.json` in that worktree. Explicit
+coordinator configurations retain their existing input/store locations and
+schemas. The legacy inventory's exact structure is:
 
 ```json
 {
