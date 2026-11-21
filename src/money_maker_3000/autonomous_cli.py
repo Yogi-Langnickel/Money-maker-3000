@@ -29,7 +29,8 @@ def source_native_packet(path, *, retention):
                             for row in rows if row['date'] not in value['unresolvedMissingDates']]}
 
 
-def coordinate(config_path=None, *, mode='cycle', allow_synthetic=False, snapshot_path=None, restore_root=None):
+def coordinate(config_path=None, *, mode='cycle', allow_synthetic=False, snapshot_path=None, restore_root=None,
+               offline_only=False):
     require(mode in ('cycle','status','replay','snapshot','restore'), 'autonomous-invalid-command')
     if config_path is None:
         return {'version':A.VERSION,'softwareHealth':'healthy','feedFreshness':'unavailable','researchEligibility':'ineligible',
@@ -39,24 +40,36 @@ def coordinate(config_path=None, *, mode='cycle', allow_synthetic=False, snapsho
     require(required <= set(config) <= required | {'collection','symbol'}, 'autonomous-invalid-config')
     require(config['version']==A.VERSION and config['source'] in ('etoro','fmp-eod','synthetic'), 'autonomous-invalid-config')
     A.R.retention_check(config['source'],config['retention'])
+    require(not offline_only or config.get('collection') is None, 'autonomous-offline-config-required')
     if mode=='restore':
         require(snapshot_path is not None and restore_root is not None, 'autonomous-restore-arguments-required')
         return V.restore(snapshot_path,restore_root,source=config['source'],retention=config['retention'])
     if mode=='replay':
         store=A.Store(config['storeRoot'],source=config['source'],retention=config['retention'],create=False)
-        return V.semantic_replay(store)
+        return V.semantic_replay(store, collector_root=config['collectorRoot'])
     require(not (config['packetPath'] and config['collectorVersionPath']), 'autonomous-ambiguous-input')
     collection_report={'status':'not-configured'}
     if mode=='cycle' and config.get('collection') is not None:
         from .research_cycle_cli import refresh_collection
         require(config['source']=='etoro' and config['collection']['retention']==config['retention']
                 and config['collection']['outputRoot']==config['collectorRoot'], 'autonomous-collector-policy-mismatch')
+        collector_root = Path(config['collectorRoot'])
+        require(not collector_root.is_dir() or V.latest_daily(collector_root, config.get('symbol', 'SPY')) is None,
+                'autonomous-competing-collector-versions')
         collection_report=refresh_collection(config['collection'])
-    packet=None; retrieval=None
+    packet=None; retrieval=None; daily_receipt=None
     if config['collectorRoot'] and not config['packetPath']:
-        version_path,retrieval=latest_collector(config['collectorRoot'], config.get('symbol','SPY'))
-        if version_path is not None:
-            packet=source_native_packet(version_path,retention=config['retention'])
+        symbol = config.get('symbol', 'SPY')
+        daily_receipt = V.latest_daily(config['collectorRoot'], symbol)
+        if daily_receipt is not None:
+            from . import etoro_daily as D
+            receipt, _ = daily_receipt
+            require(receipt['retention'] == config['retention'], 'autonomous-source-retention-conflict')
+            packet = D.packet(receipt)
+        else:
+            version_path,retrieval=latest_collector(config['collectorRoot'], symbol)
+            if version_path is not None:
+                packet=source_native_packet(version_path,retention=config['retention'])
     if config['packetPath']:
         packet=L._json(L._read(config['packetPath'],32*1024*1024))
     elif config['collectorVersionPath'] and packet is None:
@@ -66,34 +79,45 @@ def coordinate(config_path=None, *, mode='cycle', allow_synthetic=False, snapsho
         A.validate_packet(packet,allow_synthetic=allow_synthetic)
         require(packet['source']==config['source'] and packet['retention']==config['retention'], 'autonomous-input-policy-mismatch')
     root=Path(config['storeRoot'])
-    if mode=='restore':
-        require(snapshot_path is not None and restore_root is not None, 'autonomous-restore-arguments-required')
-        return V.restore(snapshot_path,restore_root,source=config['source'],retention=config['retention'])
     if not root.exists() and mode != 'cycle':
-        result=A.BOUNDARY.copy()
-        return {'version':A.VERSION,'softwareHealth':'uninitialized','feedFreshness':'unavailable',
-                'researchEligibility':'ineligible','eligibilityReasons':['no-evidence-store'],
-                'economicEvidence':'not-evaluated','status':'no-data','boundary':result}
+        result = {'version': A.VERSION, 'softwareHealth': 'uninitialized', 'feedFreshness': 'unavailable',
+                  'researchEligibility': 'ineligible', 'eligibilityReasons': ['no-evidence-store'],
+                  'economicEvidence': 'not-evaluated', 'status': 'no-data', 'boundary': A.BOUNDARY.copy()}
+        if daily_receipt is not None and mode == 'status':
+            result['dailyCollection'] = D.summary(*daily_receipt)
+            result['eligibilityReasons'] += A.validate_packet(packet)
+        return result
     store=A.Store(root,source=config['source'],retention=config['retention'],create=mode=='cycle')
-    if mode=='replay':
-        return V.semantic_replay(store)
     if mode=='snapshot':
         require(snapshot_path is not None,'autonomous-snapshot-destination-required')
         return V.snapshot(store,snapshot_path,collector_root=config['collectorRoot'],legacy_root=config['legacyRoot'],profit_root=config['profitRoot'])
     if mode=='status':
-        return A.status(store,packet)
+        result = A.status(store, packet)
+        if daily_receipt is not None:
+            result['dailyCollection'] = D.summary(*daily_receipt)
+        return result
     if packet is None:
         result=A.status(store);result['status']='no-data';return result
     reasons=A.validate_packet(packet,allow_synthetic=allow_synthetic)
+    if daily_receipt is not None:
+        V.semantic_replay(store, collector_root=config['collectorRoot'])
     with store.locked():
-        input_record=store.append('input',{'packet':packet,'sha256':S.digest(packet)})
+        input_payload = {'packet': packet, 'sha256': S.digest(packet)}
+        if daily_receipt is not None:
+            require(all(record['payload']['packet']['symbol'] == packet['symbol'] for record in store.records('input')),
+                    'autonomous-separate-currency-book-required')
+            input_payload['collectorVersionSha256'] = daily_receipt[1]
+        input_record = store.append('input', input_payload)
     if retrieval is not None:
         H.availability(store,sorted(retrieval['unresolvedMissingDates']),available=False)
         H.availability(store,sorted(retrieval['restoredDates']),available=True)
     if reasons:
         result=A.status(store,packet);result.update({'status':'input-ineligible','sourceNativeObservations':len(packet['observations']),
-                            'inputEvidenceId':input_record['id'],'observedEconomicResearch':'not-run-unqualified-input','collection':collection_report});return result
-    V.semantic_replay(store)
+                            'inputEvidenceId':input_record['id'],'observedEconomicResearch':'not-run-unqualified-input','collection':collection_report})
+        if daily_receipt is not None:
+            result['dailyCollection'] = D.summary(*daily_receipt)
+        return result
+    V.semantic_replay(store, collector_root=config['collectorRoot'])
     protocols=store.records('protocol')
     if protocols:
         protocol=protocols[-1]

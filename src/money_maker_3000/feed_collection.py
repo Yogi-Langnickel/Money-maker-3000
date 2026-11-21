@@ -253,7 +253,7 @@ def validate_interpretation(interpretation: dict, symbol: str) -> None:
         raise CollectionError("invalid-instrument-mapping-value")
     if not all(term in mapping["displayName"].lower() for term in names) or mapping["instrumentType"].lower() not in ("etf", "etfs", "exchange traded fund"):
         raise CollectionError("instrument-name-or-type-mismatch")
-    exchanges = {"SPY": {"NYSE", "NYSE ARCA", "NYSEARCA", "NEW YORK STOCK EXCHANGE"}, "QQQ": {"NASDAQ", "NASDAQ STOCK MARKET"}, "VAS": {"ASX", "AUSTRALIAN SECURITIES EXCHANGE"}}
+    exchanges = {"SPY": {"NYSE", "NYSE ARCA", "NYSEARCA", "NEW YORK STOCK EXCHANGE"}, "QQQ": {"NASDAQ", "NASDAQ STOCK MARKET"}, "VAS": {"ASX", "AUSTRALIAN SECURITIES EXCHANGE", "SYDNEY"}}
     if mapping["exchange"].upper() not in exchanges[symbol]:
         raise CollectionError("instrument-exchange-mismatch")
     if mapping["currencyVerification"] != "expected-listing-currency-not-returned-by-api" or mapping["identityStatus"] != "symbol-name-etf-exchange-matched-currency-pending":
@@ -306,7 +306,7 @@ def _close_http_error(error: urllib.error.HTTPError) -> None:
 
 class EtoroReader:
     """GET-only exact endpoint allowlist; credentials never exposed in repr/output."""
-    def __init__(self, profile: Path, *, ca_file: str | None = None):
+    def __init__(self, profile: Path, *, ca_file: str | None = None, daily=False):
         text = _private_read(profile, 32768).decode("utf-8")
         values = {}
         canonical = {"ETORO_API_KEY", "ETORO_USER_KEY"}
@@ -335,6 +335,7 @@ class EtoroReader:
         elif set(values) != canonical:
             raise CollectionError("credential-profile-missing-fields")
         self._credentials = values
+        self._daily = daily
         context = ssl.create_default_context(cafile=ca_file)
         self._opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=context), _NoRedirect(), urllib.request.ProxyHandler({}))
         self._last = 0.0
@@ -345,9 +346,17 @@ class EtoroReader:
     def get(self, path: str, query: dict | None = None) -> dict:
         if self._stopped:
             raise CollectionError("collection-stopped")
-        if path not in {"/market-data/search", "/market-data/instruments", "/market-data/instrument-types"} and not re.fullmatch(r"/market-data/instruments/[1-9][0-9]*/history/candles/desc/OneDay/(?:[1-9][0-9]{0,2}|1000)", path):
+        from . import etoro_daily as D
+
+        daily_match = re.fullmatch(r"/data/instruments/([1-9][0-9]{0,9})/candles(/coverage)?", path)
+        if daily_match:
+            if not self._daily or not _instrument_id(int(daily_match[1])):
+                raise CollectionError("endpoint-not-allowlisted")
+            if (daily_match[2] and query is not None) or (not daily_match[2] and not D.valid_query(query)):
+                raise CollectionError("query-not-allowlisted")
+        elif path not in {"/market-data/search", "/market-data/instruments", "/market-data/instrument-types"} and not re.fullmatch(r"/market-data/instruments/[1-9][0-9]*/history/candles/desc/OneDay/(?:[1-9][0-9]{0,2}|1000)", path):
             raise CollectionError("endpoint-not-allowlisted")
-        if query:
+        if query and not daily_match:
             valid = (isinstance(query, dict) and (
                 (path == "/market-data/search" and set(query) == {"fields", "internalSymbolFull", "pageSize", "pageNumber"}
                  and query["fields"] == "internalSymbolFull,displayname,internalExchangeName"
@@ -362,7 +371,7 @@ class EtoroReader:
                 raise CollectionError("query-not-allowlisted")
         elif path in {"/market-data/instruments", "/market-data/instrument-types"}:
             raise CollectionError("query-not-allowlisted")
-        if self.request_count >= 12:
+        if self.request_count >= (D.REQUEST_BUDGET if self._daily else 12):
             self._stopped = True
             raise CollectionError("run-request-budget-exhausted")
         delay = 1.1 - (time.monotonic() - self._last)
@@ -391,6 +400,8 @@ class EtoroReader:
             try:
                 code = (
                     _forbidden_code(exc) if status == 403 else
+                    "daily-provider-temporarily-unavailable" if daily_match and status in (500, 502, 503, 504) else
+                    "daily-provider-rejected-parameters" if daily_match and status == 400 else
                     {401: "authentication-failed", 404: "instrument-unavailable", 429: "rate-limit-stop"}.get(status, "provider-http-failure")
                 )
             finally:
@@ -506,6 +517,8 @@ def persist_version(root: Path, *, symbol: str, observations: list[dict], interp
     if not rows:
         raise CollectionError("no-completed-observations")
     with _store_lock(root):
+        if any(root.glob(f"{symbol}-daily-*.json")):
+            raise CollectionError("legacy-use-separate-collector-store")
         prior = None
         records = sorted(root.glob(symbol + "-retrieval-*.json"))
         if records:
@@ -581,7 +594,7 @@ def persist_version(root: Path, *, symbol: str, observations: list[dict], interp
 
 def collect(reader, *, symbols=("SPY", "QQQ", "VAS"), retrieved_at: str,
             output_root: Path | None = None, retention: dict | None = None,
-            interpretations: dict | None = None, probe_only=False) -> dict:
+            interpretations: dict | None = None, probe_only=False, daily=False, daily_bounds=None) -> dict:
     _utc(retrieved_at)
     reports = []
     rights = "blocked"
@@ -596,6 +609,11 @@ def collect(reader, *, symbols=("SPY", "QQQ", "VAS"), retrieved_at: str,
             preflight_collection(retention if retention is not None else default_retention(), interpretations, symbols, retrieved_at)
             if output_root is None:
                 raise CollectionError("output-root-required")
+            if daily_bounds is not None:
+                from . import etoro_daily as D
+                D.validate_range(*daily_bounds, retrieved_at)
+                if not daily:
+                    raise CollectionError("daily-mode-required")
         except CollectionError as exc:
             return {"schemaVersion": "feed-collection-status.v1", "retrievedAt": retrieved_at, "source": "etoro",
                     "instruments": [{"symbol": symbol, "status": "unavailable", "reason": str(exc)} for symbol in symbols],
@@ -617,6 +635,12 @@ def collect(reader, *, symbols=("SPY", "QQQ", "VAS"), retrieved_at: str,
             interpretation = (interpretations or {}).get(symbol, {})
             if interpretation["instrumentMapping"] != mapping:
                 raise CollectionError("resolved-instrument-differs-from-reviewed-mapping")
+            if daily:
+                from . import etoro_daily as D
+                summary = D.collect(reader, mapping=mapping, interpretation=interpretation, retention=policy,
+                                    root=output_root, started_at=retrieved_at, bounds=daily_bounds)
+                reports.append({"symbol": symbol, "mapping": mapping, **summary})
+                continue
             payload = reader.get(f"/market-data/instruments/{mapping['instrumentId']}/history/candles/desc/OneDay/1000")
             completed_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
             parsed = parse_candles(payload, mapping["instrumentId"], completed_at)
@@ -629,6 +653,10 @@ def collect(reader, *, symbols=("SPY", "QQQ", "VAS"), retrieved_at: str,
             reason = str(exc)
             reports.append({"symbol": symbol, "status": "unavailable", "reason": reason})
             stopped = reason in ("authentication-failed", "cloudflare-browser-signature-block", "http-forbidden-cause-unresolved", "rate-limit-stop", "collection-stopped")
+        except OSError:
+            if not daily:
+                raise
+            reports.append({"symbol": symbol, "status": "unavailable", "reason": "daily-private-store-unavailable"})
     return {"schemaVersion": "feed-collection-status.v1", "retrievedAt": retrieved_at, "source": "etoro", "instruments": reports,
             "researchRights": rights, "accountData": "absent", "execution": "blocked"}
 
@@ -637,15 +665,26 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", type=Path, required=True)
     parser.add_argument("--ca-file")
-    parser.add_argument("--symbol", action="append", choices=tuple(SYMBOLS), help="Repeat for an eligible subset; default SPY, QQQ, VAS")
+    parser.add_argument("--symbol", action="append", choices=(*SYMBOLS, "VAS.ASX"), help="Repeat for an eligible subset; default SPY, QQQ, VAS")
     parser.add_argument("--probe-only", action="store_true")
     parser.add_argument("--output-root", type=Path)
     parser.add_argument("--policy", type=Path)
     parser.add_argument("--interpretations", type=Path)
+    parser.add_argument("--daily-history", action="store_true", help="Collect advertised Data route history")
+    parser.add_argument("--daily-from", help="Inclusive UTC date for bounded Data route collection")
+    parser.add_argument("--daily-to", help="Exclusive UTC date for bounded Data route collection")
     args = parser.parse_args(argv)
-    symbols = tuple(args.symbol) if args.symbol is not None else tuple(SYMBOLS)
+    from . import etoro_daily as D
+
+    symbols = tuple("VAS" if symbol == "VAS.ASX" else symbol for symbol in args.symbol) if args.symbol is not None else tuple(SYMBOLS)
+    daily = args.daily_history or args.daily_from is not None or args.daily_to is not None
+    bounds = (args.daily_from, args.daily_to) if args.daily_from is not None or args.daily_to is not None else None
     now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     try:
+        if daily and (args.probe_only or args.daily_history and bounds is not None):
+            raise CollectionError("daily-options-conflict")
+        if bounds is not None:
+            D.validate_range(*bounds, now)
         if len(set(symbols)) != len(symbols):
             raise CollectionError("duplicate-collection-symbols")
         if not args.probe_only and (args.policy is None or args.interpretations is None or args.output_root is None):
@@ -654,13 +693,17 @@ def main(argv=None) -> int:
         meanings = _json(_private_read(args.interpretations, 65536)) if args.interpretations else None
         if not args.probe_only:
             preflight_collection(policy, meanings, symbols, now)
-        reader = EtoroReader(args.profile, ca_file=args.ca_file)
-        result = collect(reader, symbols=symbols, retrieved_at=now, output_root=args.output_root, retention=policy, interpretations=meanings, probe_only=args.probe_only)
+        reader = EtoroReader(args.profile, ca_file=args.ca_file, daily=daily)
+        result = collect(reader, symbols=symbols, retrieved_at=now, output_root=args.output_root, retention=policy,
+                         interpretations=meanings, probe_only=args.probe_only, daily=daily, daily_bounds=bounds)
     except (CollectionError, UnicodeError) as exc:
         result = {"schemaVersion": "feed-collection-status.v1", "status": "unavailable", "reason": str(exc) if isinstance(exc, CollectionError) else "credential-profile-invalid", "accountData": "absent", "execution": "blocked"}
     print(json.dumps(result, allow_nan=False, sort_keys=True))
-    return int(result.get("status") == "unavailable" or any(r["status"] == "unavailable" for r in result.get("instruments", [])))
+    return int(result.get("status") == "unavailable" or any(r["status"] in ("unavailable", "no-data") for r in result.get("instruments", [])))
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # Use the canonical module so the daily adapter shares CollectionError.
+    from .feed_collection import main as cli_main
+
+    raise SystemExit(cli_main())
