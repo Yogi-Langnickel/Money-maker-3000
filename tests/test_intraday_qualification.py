@@ -127,9 +127,10 @@ class IntradayQualificationTests(unittest.TestCase):
     def write_json(self, path, value):
         self.write_bytes(path, feed_collection._canonical(value))
 
-    def qualify(self, *, publish=False, now=CAPTURE_TIME + timedelta(minutes=2), evidence=None):
+    def qualify(self, *, publish=False, now=CAPTURE_TIME + timedelta(minutes=2), evidence=None, capture_calendar=None):
         return qualification.qualify(str(self.config), str(self.candidate), str(self.approval),
-                                     str(evidence or self.evidence), publish=publish, clock=lambda: now)
+                                     str(evidence or self.evidence), str(capture_calendar or self.calendar),
+                                     publish=publish, clock=lambda: now)
 
     def replace_candidate(self, record):
         modified = copy.deepcopy(record)
@@ -268,6 +269,51 @@ class IntradayQualificationTests(unittest.TestCase):
             self.qualify(evidence=self.inbox / "evidence.fixture")
         with self.assertRaisesRegex(morning.MorningError, "overlapping-qualification-paths"):
             self.qualify(evidence=self.calendar)
+        with self.assertRaisesRegex(morning.MorningError, "overlapping-qualification-paths"):
+            self.qualify(capture_calendar=self.approval)
+        self.assertEqual(list(self.inbox.iterdir()), [])
+
+    def test_rejects_forged_archive_calendar_digest_even_with_recomputed_receipt(self):
+        candidate = json.loads(self.original_candidate)
+        candidate["metadata"]["calendarSha256"] = "0" * 64
+        self.replace_candidate(candidate)
+        with self.assertRaisesRegex(morning.MorningError, "candidate-capture-calendar-digest-mismatch"):
+            self.qualify(publish=True)
+        self.assertEqual(list(self.inbox.iterdir()), [])
+
+    def test_archived_original_calendar_allows_extension_only_for_same_core_session(self):
+        original = self.root / "original-capture-calendar.json"
+        self.write_bytes(original, self.calendar.read_bytes())
+        monday = FRIDAY + timedelta(days=3)
+        active = copy.deepcopy(self.calendar_value)
+        active["lastDate"] = monday.isoformat()
+        active["sessions"].append({
+            "date": monday.isoformat(),
+            "opensAtUtc": morning.stamp(datetime.combine(monday, time(9, 30), morning.NEW_YORK)),
+            "closesAtUtc": morning.stamp(datetime.combine(monday, time(16), morning.NEW_YORK)),
+        })
+        self.write_json(self.calendar, active)
+        with self.assertRaisesRegex(morning.MorningError, "candidate-capture-calendar-digest-mismatch"):
+            self.qualify()
+        qualified = self.qualify(capture_calendar=original)
+        self.assertEqual(qualified["status"], "qualified")
+        self.assertEqual(qualified["captureCalendarSha256"], morning.digest(original.read_bytes()))
+        active["sessions"][-2]["closesAtUtc"] = morning.stamp(SESSION_OPEN + timedelta(minutes=210))
+        self.write_json(self.calendar, active)
+        with self.assertRaisesRegex(morning.MorningError, "candidate-session-outside-approved-calendar"):
+            self.qualify(capture_calendar=original, publish=True)
+        self.assertEqual(list(self.inbox.iterdir()), [])
+
+    def test_archive_calendar_hash_alone_cannot_approve_a_different_session(self):
+        wrong = copy.deepcopy(self.calendar_value)
+        wrong["sessions"][-1]["closesAtUtc"] = morning.stamp(SESSION_OPEN + timedelta(minutes=210))
+        archive_calendar = self.root / "misbound-archive-calendar.json"
+        self.write_json(archive_calendar, wrong)
+        candidate = json.loads(self.original_candidate)
+        candidate["metadata"]["calendarSha256"] = morning.digest(archive_calendar.read_bytes())
+        self.replace_candidate(candidate)
+        with self.assertRaisesRegex(morning.MorningError, "candidate-session-outside-approved-calendar"):
+            self.qualify(capture_calendar=archive_calendar, publish=True)
         self.assertEqual(list(self.inbox.iterdir()), [])
 
     def test_interruption_recovery_concurrent_retry_and_revision_conflict(self):
@@ -366,6 +412,33 @@ class IntradayQualificationTests(unittest.TestCase):
             self.assertEqual(writer.result(timeout=10)["status"], "published")
             self.assertEqual(checker.result(timeout=10)["status"], "already-published")
 
+    def test_withdrawal_while_waiting_for_inbox_lock_blocks_publication(self):
+        lock = qualification.inbox_lock
+        for path, reason in (
+            (self.candidate, "candidate-file-unavailable"),
+            (self.approval, "reviewed-approval-unavailable"),
+            (self.evidence, "provider-completion-evidence-unavailable"),
+        ):
+            with self.subTest(path=path.name):
+                original = path.read_bytes()
+                waiting = Event()
+
+                @contextmanager
+                def observed_lock(inbox, *, publish):
+                    waiting.set()
+                    with lock(inbox, publish=publish):
+                        yield
+
+                with patch.object(qualification, "inbox_lock", new=observed_lock), ThreadPoolExecutor(1) as pool:
+                    with lock(self.inbox, publish=True):
+                        writer = pool.submit(self.qualify, publish=True)
+                        self.assertTrue(waiting.wait(5))
+                        path.unlink()
+                    with self.assertRaisesRegex(morning.MorningError, reason):
+                        writer.result(timeout=10)
+                self.assertEqual(list(self.inbox.iterdir()), [])
+                self.write_bytes(path, original)
+
     def test_cli_check_is_read_only_with_socket_operations_denied(self):
         script = """
 import runpy
@@ -380,7 +453,8 @@ runpy.run_module('money_maker_3000.intraday_qualification', run_name='__main__')
 """
         command = [
             sys.executable, "-B", "-c", script, "--check", "--config", str(self.config),
-            "--candidate", str(self.candidate), "--approval", str(self.approval), "--evidence", str(self.evidence),
+            "--candidate", str(self.candidate), "--capture-calendar", str(self.calendar),
+            "--approval", str(self.approval), "--evidence", str(self.evidence),
         ]
         result = subprocess.run(command, capture_output=True, check=True)
         self.assertEqual(json.loads(result.stdout)["status"], "qualified")

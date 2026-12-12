@@ -107,7 +107,7 @@ def session_csv(session, minute_bars):
     return output.getvalue().encode("ascii")
 
 
-def read_candidate(path, config, now):
+def read_candidate(path, capture_calendar_raw, config, now):
     morning = intraday_morning
     raw = read_input(path, feed_collection.HTTP_RESPONSE_BODY_CAP, "candidate-file-unavailable")
     record = feed_collection._json(raw)
@@ -125,10 +125,14 @@ def read_candidate(path, config, now):
     morning.require(content["source"] == capture.SOURCE and type(content["source"]["instrumentId"]) is int
                     and metadata["learnerEligibility"] == "unqualified" and metadata["limitations"] == capture.LIMITATIONS
                     and valid_sha(metadata["calendarSha256"]), "invalid-candidate-source")
+    morning.require(morning.digest(capture_calendar_raw) == metadata["calendarSha256"],
+                    "candidate-capture-calendar-digest-mismatch")
     cutoff = morning.utc(content["cutoffUtc"])
     morning.require(morning.due_cutoff(cutoff) == cutoff, "invalid-candidate-cutoff")
+    capture_calendar = feed_collection._json(capture_calendar_raw)
+    original_sessions = morning.cutoff_sessions(capture_calendar, morning.read_calendar(capture_calendar), cutoff)
     sessions = morning.cutoff_sessions(config.calendar, config.calendar_sessions, cutoff)
-    morning.require(len(sessions) == 1, "candidate-session-outside-approved-calendar")
+    morning.require(len(sessions) == 1 and original_sessions == sessions, "candidate-session-outside-approved-calendar")
     session = sessions[0]
     morning.require(content["sessionDate"] == session.date
                     and morning.utc(content["sessionOpensAtUtc"]) == session.opens
@@ -223,33 +227,44 @@ def _now():
     return datetime.now(timezone.utc)
 
 
-def qualify(config_path, candidate_path, approval_path, evidence_path, *, publish=False, clock=_now):
+def qualify(config_path, candidate_path, approval_path, evidence_path, capture_calendar_path, *,
+            publish=False, clock=_now):
     morning = intraday_morning
     now = clock()
     inputs = tuple(map(morning.safe_path, (config_path, candidate_path, approval_path, evidence_path)))
+    original_calendar_path = morning.safe_path(capture_calendar_path)
     config_raw = read_input(inputs[0], morning.DOCUMENT_LIMIT, "qualification-config-unavailable")
     config = morning.load_config(config_path, now)
     morning.require(read_input(inputs[0], morning.DOCUMENT_LIMIT, "qualification-config-unavailable") == config_raw,
                     "qualification-config-changed")
     calendar_path = morning.safe_path(feed_collection._json(config_raw)["calendarPath"])
     protected_inputs = (*inputs, calendar_path)
-    morning.require(len(set(protected_inputs)) == len(protected_inputs) and all(
-        not path.is_relative_to(root) for path in protected_inputs for root in (config.inbox, config.store.parent)
+    morning.require(len(set(protected_inputs)) == len(protected_inputs) and original_calendar_path not in inputs and all(
+        not path.is_relative_to(root)
+        for path in (*protected_inputs, original_calendar_path)
+        for root in (config.inbox, config.store.parent)
     ), "overlapping-qualification-paths")
-    candidate = read_candidate(inputs[1], config, now)
-    manifest, approval_sha = approve(inputs[2], inputs[3], candidate, config.source, now)
-    manifest_bytes = signal_toolkit.canonical(manifest)
-    morning.validate_observation(manifest_bytes, candidate.body, config, candidate.session, now)
-    csv_path = config.inbox / (candidate.session.date + ".csv")
-    manifest_path = config.inbox / (candidate.session.date + ".json")
 
     with inbox_lock(config.inbox, publish=publish):
-        # Recheck current retention after any wait on a concurrent process.
         acquired = clock()
         morning.require(acquired >= now and morning.load_config(config_path, acquired) == config
                         and read_input(inputs[0], morning.DOCUMENT_LIMIT, "qualification-config-unavailable") == config_raw,
                         "qualification-config-or-clock-changed")
+        # Read authorization only after taking the lock so a withdrawn
+        # approval or evidence file cannot be reused after a publication wait.
+        capture_calendar_raw = read_input(original_calendar_path, morning.DOCUMENT_LIMIT,
+                                          "candidate-capture-calendar-unavailable")
+        candidate = read_candidate(inputs[1], capture_calendar_raw, config, acquired)
+        manifest, approval_sha = approve(inputs[2], inputs[3], candidate, config.source, acquired)
+        manifest_bytes = signal_toolkit.canonical(manifest)
+        morning.validate_observation(manifest_bytes, candidate.body, config, candidate.session, acquired)
+        csv_path = config.inbox / (candidate.session.date + ".csv")
+        manifest_path = config.inbox / (candidate.session.date + ".json")
         has_body, has_manifest = output_state(csv_path, manifest_path, candidate.body, manifest_bytes)
+        checked = clock()
+        morning.require(checked >= acquired and morning.load_config(config_path, checked) == config
+                        and read_input(inputs[0], morning.DOCUMENT_LIMIT, "qualification-config-unavailable") == config_raw,
+                        "qualification-config-or-clock-changed")
         if publish:
             for path, raw, exists in ((csv_path, candidate.body, has_body),
                                       (manifest_path, manifest_bytes, has_manifest)):
@@ -271,6 +286,7 @@ def qualify(config_path, candidate_path, approval_path, evidence_path, *, publis
         "sessionDate": candidate.session.date,
         "candidateCutoffUtc": morning.stamp(candidate.cutoff),
         "candidateObservedAtUtc": morning.stamp(candidate.observed),
+        "captureCalendarSha256": morning.digest(capture_calendar_raw),
         "operatorReviewedAtUtc": manifest["observedAtUtc"],
         "providerCompletedAtUtc": manifest["providerCompletedAtUtc"],
         "providerReceiptSha256": candidate.receipt_sha,
@@ -278,7 +294,7 @@ def qualify(config_path, candidate_path, approval_path, evidence_path, *, publis
         "completionEvidenceSha256": manifest["completionEvidenceSha256"],
         "csvSha256": manifest["sha256"],
         "durablyAvailableAtUtc": morning.stamp(available) if available is not None else None,
-        "lateForCandidateCutoff": (available or acquired) > candidate.cutoff,
+        "lateForCandidateCutoff": (available or checked) > candidate.cutoff,
         "boundary": {"providerCalls": "blocked", "execution": "blocked", "accountData": "absent"},
     }
 
@@ -290,11 +306,13 @@ def main(argv=None):
     mode.add_argument("--publish", action="store_true", help="Publish an explicitly approved session.")
     parser.add_argument("--config", required=True)
     parser.add_argument("--candidate", required=True)
+    parser.add_argument("--capture-calendar", required=True, help="Exact calendar file used for the archived capture.")
     parser.add_argument("--approval", required=True)
     parser.add_argument("--evidence", required=True)
     args = parser.parse_args(argv)
     try:
-        result = qualify(args.config, args.candidate, args.approval, args.evidence, publish=args.publish)
+        result = qualify(args.config, args.candidate, args.approval, args.evidence, args.capture_calendar,
+                         publish=args.publish)
     except (intraday_morning.MorningError, intraday_learning.IntradayLearningError,
             autonomous_research.EconomicError, feed_collection.CollectionError) as error:
         result = {"version": VERSION, "status": "blocked", "reason": str(error)}

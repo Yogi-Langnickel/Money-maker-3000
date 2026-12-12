@@ -123,8 +123,10 @@ Use the offline handoff after an independent operator reviews both the
 approved learner source profile and a provider statement about the completed
 version of the exact archived candidate. Keep the original provider evidence,
 review approval, candidate archive and learner config in separate owner-only
-files outside the inbox and state directory. The provider evidence must
-identify the corresponding version and substantiate its completion instant.
+files outside the inbox and state directory. Preserve the exact calendar file
+used by capture alongside the archive. The provider evidence must identify
+the corresponding version and substantiate its completion instant. Verify
+the source basis, adjustments, and completion evidence before approving.
 Timestamp-grid coverage, matching 1-minute and 15-minute OHLC, response
 retrieval and local file timestamps are insufficient completion evidence.
 
@@ -145,30 +147,43 @@ these exact fields.
 
 The approval records the operator's review. A digest identifies bytes. The
 handoff checks those bytes against the approval without authenticating a
-provider signature or interpreting a support statement. Keep the original
-provider evidence available for review.
+provider signature or interpreting a support statement. Keep the approval
+and original evidence immutable. To withdraw a queued approval, remove its
+private file before the handoff acquires the inbox lock or revoke the
+applicable source policy.
 
 ```sh
+repo=/ABSOLUTE/PATH/TO/REVIEWED/Money-maker-3000
+python="$(python3.13 -B -c 'import sys; from pathlib import Path; print(Path(sys.executable).resolve())')"
 qualification_module=money_maker_3000.intraday_qualification
 learner_config=/ABSOLUTE/PATH/TO/learner-private.json
 candidate=/ABSOLUTE/PATH/TO/archived-candidate.json
+capture_calendar=/ABSOLUTE/PATH/TO/original-capture-calendar.json
 approval=/ABSOLUTE/PATH/TO/exact-version-approval.json
 evidence=/ABSOLUTE/PATH/TO/original-provider-evidence
 
 PYTHONPATH="$repo/src" "$python" -B -s -m "$qualification_module" --check \
-  --config "$learner_config" --candidate "$candidate" --approval "$approval" --evidence "$evidence"
+  --config "$learner_config" --candidate "$candidate" --capture-calendar "$capture_calendar" \
+  --approval "$approval" --evidence "$evidence"
 PYTHONPATH="$repo/src" "$python" -B -s -m "$qualification_module" --publish \
-  --config "$learner_config" --candidate "$candidate" --approval "$approval" --evidence "$evidence"
+  --config "$learner_config" --candidate "$candidate" --capture-calendar "$capture_calendar" \
+  --approval "$approval" --evidence "$evidence"
 ```
 
-`--check` verifies the exact archive and approval, active retention, trusted
-session boundaries and both candle grids without writing an inbox. It
-requires the derived 15-minute prices to match the archived native OHLC and
-preserves the minute decimal values. Provider-reported volume is outside the
-matching requirement and remains unused by training. Following successful
-review, `--publish` creates the learner CSV, then publishes its manifest as
-the intake marker. An interrupted run may leave the identical CSV and can be
-retried. Existing bytes must match exactly for reuse.
+`--check` verifies the archive, approval, active retention and both candle
+grids without writing to the inbox. The capture calendar's bytes must match
+the receipt's SHA-256. The capture calendar and the current approved learner
+calendar must select the same core session and time bounds for the original
+cutoff. If the current calendar has been extended, pass the exact original
+archive calendar. Both modes run offline and check retention against the
+actual local clock after any wait on the inbox lock.
+
+The handoff requires the derived 15-minute prices to match the archived
+native OHLC and preserves the minute decimal values. Provider-reported volume
+is outside the matching requirement and remains unused by training. Following
+successful review, `--publish` creates the learner CSV, then publishes its
+manifest as the intake marker. An interrupted run may leave the identical CSV
+and can be retried. Existing bytes must match exactly for reuse.
 
 The manifest records the reviewed local snapshot time. The learner further
 checks each file's modification and metadata change time. A later publication
