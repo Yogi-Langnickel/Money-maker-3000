@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.money-maker-3000.spy-intraday-morning</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/ABSOLUTE/PATH/TO/python3.13</string>
+    <string>-B</string>
+    <string>-s</string>
+    <string>-m</string>
+    <string>money_maker_3000.intraday_morning</string>
+    <string>run</string>
+    <string>--config</string>
+    <string>/ABSOLUTE/PATH/TO/private-intraday-morning-config.json</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/ABSOLUTE/PATH/TO/reviewed-Money-maker-3000</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PYTHONPATH</key>
+    <string>/ABSOLUTE/PATH/TO/reviewed-Money-maker-3000/src</string>
+  </dict>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>9</integer>
+    <key>Minute</key>
+    <integer>30</integer>
+  </dict>
+  <key>Umask</key>
+  <integer>63</integer>
+  <key>StandardOutPath</key>
+  <string>/ABSOLUTE/PATH/TO/private-intraday-morning-logs/stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>/ABSOLUTE/PATH/TO/private-intraday-morning-logs/stderr.log</string>
+</dict>
+</plist>

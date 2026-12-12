@@ -91,6 +91,23 @@ scoped metadata probe, resolving that approval conflict. No further user approva
 is required for these authorized read-only calls. This does not waive provider
 model-use terms or change the existing research-training gate.
 
+## Scoped SPY intraday candidate collector authorization (2026-12-12)
+
+The user selected eToro as the read-only source for the recurring offline SPY
+one-minute and fifteen-minute research goal. The separate opt-in
+`etoro_spy_intraday_capture` command may use the existing private eToro
+market-read profile after the retention preflight, solely for authenticated
+GET requests to these exact no-query routes:
+
+- `/market-data/instruments/3000/history/candles/desc/OneMinute/1000`
+- `/market-data/instruments/3000/history/candles/desc/FifteenMinutes/160`
+
+This exception allows candidate observations in a separate private archive.
+Source price, availability, adjustment and finality must be qualified before
+learner intake. The worker, offline learner and replay remain credential-free.
+The command does not authorize account reads, account changes, order preview,
+execution, other providers or routes, credential changes, or a live schedule.
+
 ## Workspace Agent Bootstrap
 
 This project participates in the Coding workspace orchestration policy.

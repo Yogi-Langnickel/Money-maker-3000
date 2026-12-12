@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.yogi.money-maker.spy-intraday-candidate-capture</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/ABSOLUTE/PATH/TO/python3.13</string>
+    <string>-B</string>
+    <string>-s</string>
+    <string>-m</string>
+    <string>money_maker_3000.etoro_spy_intraday_capture</string>
+    <string>--config</string>
+    <string>/ABSOLUTE/PATH/TO/private-intraday-candidate-capture-config.json</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/ABSOLUTE/PATH/TO/reviewed-Money-maker-3000</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PYTHONPATH</key>
+    <string>/ABSOLUTE/PATH/TO/reviewed-Money-maker-3000/src</string>
+    <key>SSL_CERT_FILE</key>
+    <string>/etc/ssl/cert.pem</string>
+  </dict>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>9</integer>
+    <key>Minute</key>
+    <integer>20</integer>
+  </dict>
+  <key>Umask</key>
+  <integer>63</integer>
+  <key>StandardOutPath</key>
+  <string>/ABSOLUTE/PATH/TO/private-intraday-candidate-capture-logs/stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>/ABSOLUTE/PATH/TO/private-intraday-candidate-capture-logs/stderr.log</string>
+</dict>
+</plist>

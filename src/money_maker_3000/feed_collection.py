@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 import fcntl
 import hashlib
 import http.client
@@ -33,6 +34,10 @@ PRICE_FIELDS = ("open", "high", "low", "close", "volume")
 HTTP_ERROR_BODY_CAP = 16 * 1024
 HTTP_RESPONSE_BODY_CAP = 4 * 1024 * 1024
 ETORO_USER_AGENT = "personal-research-client/1.0"
+SPY_INTRADAY_PATHS = (
+    "/market-data/instruments/3000/history/candles/desc/OneMinute/1000",
+    "/market-data/instruments/3000/history/candles/desc/FifteenMinutes/160",
+)
 _CLOUDFLARE_BROWSER_SIGNATURE_TITLE = "Error 1010: Access denied"
 _CLOUDFLARE_BROWSER_SIGNATURE_DETAIL = "The site owner has blocked access based on your browser's signature."
 
@@ -59,7 +64,7 @@ def _canonical(value: object) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
 
-def _json(data: bytes) -> object:
+def _json(data: bytes, *, exact_decimals=False) -> object:
     # Support confirmed equal duplicated search instrumentId keys mean one ID.
     # Avoid requesting that projection; keep all incoming duplicate keys invalid.
     def pairs(items):
@@ -70,8 +75,9 @@ def _json(data: bytes) -> object:
             result[key] = value
         return result
     try:
-        return json.loads(data, object_pairs_hook=pairs, parse_constant=lambda _: (_ for _ in ()).throw(CollectionError("invalid-json-number")))
-    except (UnicodeError, json.JSONDecodeError, RecursionError):
+        return json.loads(data, object_pairs_hook=pairs, parse_float=Decimal if exact_decimals else float,
+                          parse_constant=lambda _: (_ for _ in ()).throw(CollectionError("invalid-json-number")))
+    except (UnicodeError, json.JSONDecodeError, RecursionError, InvalidOperation):
         raise CollectionError("invalid-json") from None
 
 
@@ -334,7 +340,9 @@ def _response_body(response):
 
 class EtoroReader:
     """GET-only exact endpoint allowlist; credentials never exposed in repr/output."""
-    def __init__(self, profile: Path, *, ca_file: str | None = None, daily=False):
+    def __init__(self, profile: Path, *, ca_file: str | None = None, daily=False, spy_intraday=False):
+        if type(spy_intraday) is not bool or daily and spy_intraday:
+            raise CollectionError("conflicting-reader-modes")
         text = _private_read(profile, 32768).decode("utf-8")
         values = {}
         canonical = {"ETORO_API_KEY", "ETORO_USER_KEY"}
@@ -364,23 +372,43 @@ class EtoroReader:
             raise CollectionError("credential-profile-missing-fields")
         self._credentials = values
         self._daily = daily
+        self._spy_intraday = spy_intraday
         context = ssl.create_default_context(cafile=ca_file)
         self._opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=context), _NoRedirect(), urllib.request.ProxyHandler({}))
         self._last = 0.0
         self._stopped = False
         self.request_count = 0
         self.last_request_id: str | None = None
+        self.last_response_sha256: str | None = None
 
     def get(self, path: str, query: dict | None = None) -> dict:
         if self._stopped:
             raise CollectionError("collection-stopped")
         from . import etoro_daily as D
 
+        daily_match = None
+        if self._spy_intraday:
+            if path not in SPY_INTRADAY_PATHS:
+                raise CollectionError("endpoint-not-allowlisted")
+            if query is not None:
+                raise CollectionError("query-not-allowlisted")
+        else:
+            daily_match = self._allow_market_read(path, query, D)
+        if self._spy_intraday:
+            budget = len(SPY_INTRADAY_PATHS)
+        else:
+            budget = D.REQUEST_BUDGET if self._daily else 12
+        if self.request_count >= budget:
+            self._stopped = True
+            raise CollectionError("run-request-budget-exhausted")
+        return self._get(path, query, daily_match)
+
+    def _allow_market_read(self, path, query, daily_api):
         daily_match = re.fullmatch(r"/data/instruments/([1-9][0-9]{0,9})/candles(/coverage)?", path)
         if daily_match:
             if not self._daily or not _instrument_id(int(daily_match[1])):
                 raise CollectionError("endpoint-not-allowlisted")
-            if (daily_match[2] and query is not None) or (not daily_match[2] and not D.valid_query(query)):
+            if (daily_match[2] and query is not None) or (not daily_match[2] and not daily_api.valid_query(query)):
                 raise CollectionError("query-not-allowlisted")
         elif path not in {"/market-data/search", "/market-data/instruments", "/market-data/instrument-types"} and not re.fullmatch(r"/market-data/instruments/[1-9][0-9]*/history/candles/desc/OneDay/(?:[1-9][0-9]{0,2}|1000)", path):
             raise CollectionError("endpoint-not-allowlisted")
@@ -399,9 +427,9 @@ class EtoroReader:
                 raise CollectionError("query-not-allowlisted")
         elif path in {"/market-data/instruments", "/market-data/instrument-types"}:
             raise CollectionError("query-not-allowlisted")
-        if self.request_count >= (D.REQUEST_BUDGET if self._daily else 12):
-            self._stopped = True
-            raise CollectionError("run-request-budget-exhausted")
+        return daily_match
+
+    def _get(self, path, query, daily_match):
         delay = 1.1 - (time.monotonic() - self._last)
         if delay > 0:
             time.sleep(delay)
@@ -409,6 +437,7 @@ class EtoroReader:
         if query:
             url += "?" + urllib.parse.urlencode(query)
         self.last_request_id = str(uuid.uuid4())
+        self.last_response_sha256 = None
         headers = {"x-api-key": self._credentials["ETORO_API_KEY"], "x-user-key": self._credentials["ETORO_USER_KEY"], "x-request-id": self.last_request_id, "Accept": "application/json", "User-Agent": ETORO_USER_AGENT}
         self._last = time.monotonic()
         self.request_count += 1
@@ -416,7 +445,10 @@ class EtoroReader:
             with self._opener.open(urllib.request.Request(url, headers=headers, method="GET"), timeout=20) as response:
                 if response.headers.get("RateLimit-Remaining") == "0":
                     self._stopped = True
-                result = _json(_response_body(response))
+                body = _response_body(response)
+                if self._spy_intraday:
+                    self.last_response_sha256 = hashlib.sha256(body).hexdigest()
+                result = _json(body, exact_decimals=self._spy_intraday)
                 if not isinstance(result, dict):
                     raise CollectionError("invalid-response-shape")
                 return result
