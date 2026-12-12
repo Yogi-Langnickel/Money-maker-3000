@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
+import plistlib
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
@@ -15,6 +16,7 @@ from money_maker_3000 import intraday_morning as morning
 
 UTC = timezone.utc
 CAPTURE_TIME = datetime(2026, 12, 11, 22, 20, tzinfo=UTC)
+CUTOFF = CAPTURE_TIME + timedelta(minutes=10)
 OPEN = datetime(2026, 12, 11, 14, 30, tzinfo=UTC)
 FIXTURE_RETENTION = {
     "source": "etoro", "status": "approved", "retentionAllowed": True, "researchAllowed": True,
@@ -44,6 +46,81 @@ def response(interval, count):
 def private_json(path, value):
     path.write_text(json.dumps(value))
     path.chmod(0o600)
+
+
+class CaptureTimingTests(unittest.TestCase):
+    def test_normal_window_has_priority_and_following_morning_can_recover(self):
+        for now, cutoff, mode in (
+            (CAPTURE_TIME, CUTOFF, "scheduled-window"),
+            (CUTOFF - timedelta(microseconds=1), CUTOFF, "scheduled-window"),
+            (CUTOFF, CUTOFF, "scheduled-recovery"),
+            (CUTOFF + timedelta(hours=9), CUTOFF, "scheduled-recovery"),
+            (CAPTURE_TIME + timedelta(days=1) - timedelta(minutes=1), CUTOFF, "scheduled-recovery"),
+            (CAPTURE_TIME + timedelta(days=1), CUTOFF + timedelta(days=1), "scheduled-window"),
+        ):
+            with self.subTest(now=now):
+                self.assertEqual(candidate._cutoff(now, None, True), (cutoff, mode))
+        for now in (CAPTURE_TIME - timedelta(microseconds=1), CUTOFF, CUTOFF + timedelta(hours=9)):
+            with self.subTest(default=now), self.assertRaisesRegex(morning.MorningError, "outside-morning"):
+                candidate._cutoff(now, None, False)
+
+    def test_melbourne_fall_back_uses_a_strict_24_hour_elapsed_limit(self):
+        due = datetime(2026, 4, 4, 9, 30, tzinfo=morning.MELBOURNE)
+        deadline = datetime(2026, 4, 5, 8, 30, tzinfo=morning.MELBOURNE)
+        just_before = deadline - timedelta(microseconds=1)
+        due_utc = due.astimezone(UTC)
+        self.assertEqual(candidate._cutoff(just_before, None, True), (due_utc, "scheduled-recovery"))
+        self.assertEqual(candidate._cutoff(just_before, due, False), (due_utc, "manual-as-of"))
+        for now in (deadline, deadline + timedelta(microseconds=1)):
+            with self.subTest(now=now):
+                with self.assertRaisesRegex(morning.MorningError, "recovery-cutoff-out-of-window"):
+                    candidate._cutoff(now, None, True)
+                with self.assertRaisesRegex(morning.MorningError, "historical-capture-out-of-window"):
+                    candidate._cutoff(now, due, False)
+        next_window = datetime(2026, 4, 5, 9, 20, tzinfo=morning.MELBOURNE)
+        next_due = (next_window + timedelta(minutes=10)).astimezone(UTC)
+        self.assertEqual(candidate._cutoff(next_window, None, True), (next_due, "scheduled-window"))
+
+    def test_melbourne_spring_forward_still_uses_latest_due_cutoff_before_window(self):
+        due = datetime(2026, 10, 3, 9, 30, tzinfo=morning.MELBOURNE).astimezone(UTC)
+        wake = datetime(2026, 10, 4, 9, 19, tzinfo=morning.MELBOURNE)
+        self.assertEqual(wake.astimezone(UTC) - due, timedelta(hours=22, minutes=49))
+        self.assertEqual(candidate._cutoff(wake, None, True), (due, "scheduled-recovery"))
+
+    def test_manual_as_of_keeps_controls_and_cannot_combine_with_recovery(self):
+        now = CUTOFF + timedelta(hours=23, minutes=59)
+        self.assertEqual(candidate._cutoff(now, CUTOFF, False), (CUTOFF, "manual-as-of"))
+        with self.assertRaisesRegex(morning.MorningError, "historical-capture-out-of-window"):
+            candidate._cutoff(now, now + timedelta(seconds=1), False)
+        with self.assertRaisesRegex(morning.MorningError, "conflicting-capture-time-modes"):
+            candidate._cutoff(now, CUTOFF, True)
+
+    def test_cli_passes_recovery_and_manual_modes_without_combining_them(self):
+        config = "/fixture/config.json"
+        with patch.object(candidate, "capture", return_value={"status": "market-closed"}) as run, patch("builtins.print"):
+            self.assertEqual(candidate.main(["--config", config]), 0)
+            run.assert_called_once_with(config, as_of=None, recover_after_cutoff=False)
+            run.reset_mock()
+            self.assertEqual(candidate.main(["--config", config, "--recover-after-cutoff"]), 0)
+            run.assert_called_once_with(config, as_of=None, recover_after_cutoff=True)
+            run.reset_mock()
+            self.assertEqual(candidate.main(["--config", config, "--as-of", morning.stamp(CUTOFF)]), 0)
+            run.assert_called_once_with(config, as_of=CUTOFF, recover_after_cutoff=False)
+            run.reset_mock()
+            with patch("sys.stderr"), self.assertRaises(SystemExit) as error:
+                candidate.main(["--config", config, "--recover-after-cutoff", "--as-of", morning.stamp(CUTOFF)])
+            self.assertEqual(error.exception.code, 2)
+            run.assert_not_called()
+
+    def test_template_opts_in_without_changing_the_daily_timer(self):
+        template = Path(__file__).resolve().parents[1] / "docs/intraday-morning-capture-launchd.plist.template"
+        plist = plistlib.loads(template.read_bytes())
+        self.assertEqual(plist["Label"], "com.yogi.money-maker.spy-intraday-candidate-capture")
+        self.assertEqual(plist["StartCalendarInterval"], {"Hour": 9, "Minute": 20})
+        self.assertEqual(plist["ProgramArguments"].count("--recover-after-cutoff"), 1)
+        self.assertNotIn("--as-of", plist["ProgramArguments"])
+        for timer in ("RunAtLoad", "StartInterval", "KeepAlive"):
+            self.assertNotIn(timer, plist)
 
 
 class ReaderModeTests(unittest.TestCase):
@@ -133,7 +210,7 @@ class CandidateCaptureTests(unittest.TestCase):
         private_json(self.calendar_path, self.calendar)
         private_json(self.config_path, self.config)
 
-    def fetch(self, *, responses=None, now=CAPTURE_TIME, as_of=None):
+    def fetch(self, *, responses=None, now=CAPTURE_TIME, as_of=None, recover_after_cutoff=False):
         reader = MagicMock()
         queued = iter(responses if responses is not None else [response("OneMinute", 390), response("FifteenMinutes", 26)])
 
@@ -146,7 +223,8 @@ class CandidateCaptureTests(unittest.TestCase):
 
         reader.get.side_effect = get
         factory = MagicMock(return_value=reader)
-        result = candidate.capture(str(self.config_path), as_of=as_of, clock=lambda: now, reader_factory=factory)
+        result = candidate.capture(str(self.config_path), as_of=as_of, recover_after_cutoff=recover_after_cutoff,
+                                   clock=lambda: now, reader_factory=factory)
         return result, reader, factory
 
     def test_complete_archive_reuse_and_revisions(self):
@@ -154,6 +232,7 @@ class CandidateCaptureTests(unittest.TestCase):
         factory.assert_called_once_with(self.profile_path, spy_intraday=True)
         self.assertEqual([item.args[0] for item in reader.get.call_args_list], list(collector.SPY_INTRADAY_PATHS))
         self.assertEqual(first["status"], "candidate-captured")
+        self.assertEqual(first["captureMode"], "scheduled-window")
         self.assertEqual(first["archiveAction"], "created")
         self.assertEqual(first["coverage"]["OneMinute"]["expectedCoreBars"], 390)
         self.assertEqual(first["coverage"]["FifteenMinutes"]["expectedCoreBars"], 26)
@@ -201,7 +280,47 @@ class CandidateCaptureTests(unittest.TestCase):
         late, _, _ = self.fetch(now=CAPTURE_TIME + timedelta(minutes=20),
                                 as_of=CAPTURE_TIME + timedelta(minutes=10))
         self.assertEqual(late["sessionDate"], "2026-12-11")
+        self.assertEqual(late["captureMode"], "manual-as-of")
         self.assertTrue(late["retrievedAfterCutoff"])
+
+    def test_recovery_archives_actual_late_retrieval_for_only_the_latest_due_cutoff(self):
+        now = CUTOFF + timedelta(minutes=15)
+        result, reader, factory = self.fetch(now=now, recover_after_cutoff=True)
+        factory.assert_called_once_with(self.profile_path, spy_intraday=True)
+        self.assertEqual([item.args[0] for item in reader.get.call_args_list], list(collector.SPY_INTRADAY_PATHS))
+        self.assertEqual((result["status"], result["captureMode"]), ("candidate-captured", "scheduled-recovery"))
+        self.assertEqual(result["cutoffUtc"], morning.stamp(CUTOFF))
+        self.assertEqual(result["retrievedAtUtc"], morning.stamp(now))
+        self.assertTrue(result["retrievedAfterCutoff"])
+        self.assertEqual(result["boundary"]["learnerEligibility"], "unqualified")
+        stored = json.loads(next(self.archive.glob("candidate-*.json")).read_bytes())
+        self.assertEqual(stored["content"]["cutoffUtc"], morning.stamp(CUTOFF))
+        self.assertEqual(stored["content"]["sessionDate"], "2026-12-11")
+        self.assertEqual(stored["metadata"]["firstObservedAtUtc"], morning.stamp(now))
+        self.assertNotIn("captureMode", stored["content"])
+        self.assertNotIn("captureMode", stored["metadata"])
+        self.assertFalse(list(self.learner_inbox.iterdir()))
+        partial, _, _ = self.fetch(now=now, recover_after_cutoff=True,
+                                   responses=[response("OneMinute", 389), response("FifteenMinutes", 26)])
+        self.assertEqual((partial["status"], partial["captureMode"]), ("partial-candidate", "scheduled-recovery"))
+        self.assertEqual(partial["coverage"]["OneMinute"]["missingCoreBars"], 1)
+
+    def test_recovery_on_closed_day_or_expired_retention_never_reads_provider(self):
+        closed, reader, factory = self.fetch(now=CUTOFF + timedelta(days=1, minutes=15), recover_after_cutoff=True)
+        self.assertEqual((closed["status"], closed["captureMode"]), ("market-closed", "scheduled-recovery"))
+        self.assertEqual(closed["cutoffUtc"], morning.stamp(CUTOFF + timedelta(days=1)))
+        self.assertEqual(closed["requests"], [])
+        factory.assert_not_called()
+        reader.get.assert_not_called()
+        private_json(self.config_path, {**self.config, "retention": {
+            **FIXTURE_RETENTION, "expiresAt": morning.stamp(CUTOFF + timedelta(minutes=1)),
+        }})
+        factory = MagicMock()
+        with self.assertRaisesRegex(collector.CollectionError, "retention-expired"):
+            candidate.capture(str(self.config_path), clock=lambda: CUTOFF + timedelta(minutes=2),
+                              reader_factory=factory, recover_after_cutoff=True)
+        factory.assert_not_called()
+        self.assertFalse(list(self.archive.iterdir()))
 
     def test_no_credentials_or_transport_on_closed_day_or_invalid_preflight(self):
         result, reader, factory = self.fetch(now=CAPTURE_TIME + timedelta(days=1))

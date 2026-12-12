@@ -26,19 +26,26 @@ LIMITATIONS = [
 ]
 
 
-def _cutoff(now, as_of):
+def _cutoff(now, as_of, recover_after_cutoff):
     morning = intraday_morning
     morning.require(isinstance(now, datetime) and now.utcoffset() is not None, "invalid-capture-clock")
+    now = now.astimezone(timezone.utc)
+    oldest = now - timedelta(hours=24)
     if as_of is not None:
+        morning.require(not recover_after_cutoff, "conflicting-capture-time-modes")
         morning.require(isinstance(as_of, datetime) and as_of.utcoffset() is not None
-                        and now - timedelta(hours=24) < as_of <= now, "historical-capture-out-of-window")
+                        and oldest < as_of <= now, "historical-capture-out-of-window")
         cutoff = morning.due_cutoff(as_of)
-        morning.require(now - timedelta(hours=24) < cutoff <= now, "historical-capture-out-of-window")
-        return cutoff
+        morning.require(oldest < cutoff <= now, "historical-capture-out-of-window")
+        return cutoff, "manual-as-of"
     melbourne = now.astimezone(morning.MELBOURNE)
     cutoff = datetime.combine(melbourne.date(), morning.MORNING, morning.MELBOURNE).astimezone(timezone.utc)
-    morning.require(cutoff - timedelta(minutes=10) <= now < cutoff, "outside-morning-capture-window")
-    return cutoff
+    if cutoff - timedelta(minutes=10) <= now < cutoff:
+        return cutoff, "scheduled-window"
+    morning.require(recover_after_cutoff, "outside-morning-capture-window")
+    due = morning.due_cutoff(now)
+    morning.require(oldest < due <= now, "recovery-cutoff-out-of-window")
+    return due, "scheduled-recovery"
 
 
 def _load_config(config_path, now):
@@ -181,13 +188,14 @@ def _now():
     return datetime.now(timezone.utc)
 
 
-def capture(config_path, *, as_of=None, clock=_now, reader_factory=feed_collection.EtoroReader):
+def capture(config_path, *, as_of=None, recover_after_cutoff=False, clock=_now,
+            reader_factory=feed_collection.EtoroReader):
     morning = intraday_morning
     now = clock()
-    cutoff = _cutoff(now, as_of)
+    cutoff, mode = _cutoff(now, as_of, recover_after_cutoff)
     profile, archive, calendar, calendar_sessions, calendar_digest, retention = _load_config(config_path, now)
     sessions = morning.cutoff_sessions(calendar, calendar_sessions, cutoff)
-    result = {"version": VERSION, "source": dict(SOURCE), "cutoffUtc": morning.stamp(cutoff),
+    result = {"version": VERSION, "source": dict(SOURCE), "cutoffUtc": morning.stamp(cutoff), "captureMode": mode,
               "boundary": dict(BOUNDARY), "limitations": list(LIMITATIONS), "requests": []}
     if not sessions:
         return {**result, "status": "market-closed"}
@@ -247,10 +255,14 @@ def capture(config_path, *, as_of=None, clock=_now, reader_factory=feed_collecti
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True)
-    parser.add_argument("--as-of", help="Use a previously due Melbourne cutoff within the last 24 hours.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--as-of", help="Use a previously due Melbourne cutoff within the last 24 hours.")
+    mode.add_argument("--recover-after-cutoff", action="store_true",
+                      help="Outside the scheduled window, try only the latest due cutoff under 24 hours old.")
     args = parser.parse_args(argv)
     try:
-        report = capture(args.config, as_of=intraday_morning.utc(args.as_of) if args.as_of else None)
+        report = capture(args.config, as_of=intraday_morning.utc(args.as_of) if args.as_of else None,
+                         recover_after_cutoff=args.recover_after_cutoff)
     except (feed_collection.CollectionError, intraday_morning.MorningError) as error:
         report = {"version": VERSION, "status": "blocked", "reason": str(error), "boundary": dict(BOUNDARY)}
     except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):

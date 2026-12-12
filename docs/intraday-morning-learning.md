@@ -74,10 +74,17 @@ around both order windows, and causal fill assumptions.
 
 ## 09:20 eToro candidate capture
 
-The scheduled capture accepts starts from 09:20 inclusive until 09:30
-exclusive Melbourne time. It skips provider access when the calendar shows
-no applicable core session. A valid run uses the two exact authenticated
-GET routes in the collector scope. It preserves timestamp labels and exact
+The normal capture window starts at 09:20 inclusive and ends at 09:30
+exclusive Melbourne time. The template passes `--recover-after-cutoff` so
+a wake outside that window can recover the latest already-due 09:30 cutoff
+if it is strictly less than 24 elapsed hours old. The current morning takes
+priority during the normal window. macOS coalesces missed calendar intervals
+after sleep, and the capture checks one cutoff per invocation.
+[Apple scheduled jobs](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/ScheduledJobs.html)
+
+Capture skips provider access when the selected cutoff has no applicable
+core session. An eligible run uses the two exact authenticated GET routes
+in the collector scope. It preserves timestamp labels and exact
 numeric decimal values for the in-scope bars, plus retrieval metadata and
 the SHA-256 of each response body as received. Capture reads the existing
 market-read profile through the collector. Keep the profile path in the
@@ -113,9 +120,13 @@ Review retention using the [collector policy](feed-collection.md). A
 `partial-candidate` records describe missing expected bars. Verify the
 observed times, interval coverage and candidate receipt digest. Both records
 carry unqualified learner eligibility. The capture command does not publish
-a qualified session to the inbox. A clock override can select an already
-due cutoff within the preceding 24 hours for controlled manual diagnosis.
-The template uses the actual clock.
+a qualified session to the inbox. Reports that include `cutoffUtc` record
+`captureMode` as `scheduled-window`, `scheduled-recovery` or `manual-as-of`.
+Recovery records the original cutoff and the actual retrieval.
+`retrievedAfterCutoff` indicates a late observation. Manual invocation
+without either option requires the normal window. For controlled manual diagnosis,
+`--as-of` selects a previously due cutoff within 24 elapsed hours and is
+mutually exclusive with `--recover-after-cutoff`.
 
 ## Review and publish an exact candidate
 

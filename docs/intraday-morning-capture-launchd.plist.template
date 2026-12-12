@@ -13,6 +13,7 @@
     <string>money_maker_3000.etoro_spy_intraday_capture</string>
     <string>--config</string>
     <string>/ABSOLUTE/PATH/TO/private-intraday-candidate-capture-config.json</string>
+    <string>--recover-after-cutoff</string>
   </array>
   <key>WorkingDirectory</key>
   <string>/ABSOLUTE/PATH/TO/reviewed-Money-maker-3000</string>
