@@ -117,6 +117,67 @@ a qualified session to the inbox. A clock override can select an already
 due cutoff within the preceding 24 hours for controlled manual diagnosis.
 The template uses the actual clock.
 
+## Review and publish an exact candidate
+
+Use the offline handoff after an independent operator reviews both the
+approved learner source profile and a provider statement about the completed
+version of the exact archived candidate. Keep the original provider evidence,
+review approval, candidate archive and learner config in separate owner-only
+files outside the inbox and state directory. The provider evidence must
+identify the corresponding version and substantiate its completion instant.
+Timestamp-grid coverage, matching 1-minute and 15-minute OHLC, response
+retrieval and local file timestamps are insufficient completion evidence.
+
+Create a private `money-maker-etoro-spy-intraday-approval.v1` JSON document with
+these exact fields.
+
+| Field | Value |
+| --- | --- |
+| `version` | `money-maker-etoro-spy-intraday-approval.v1` |
+| `decision` | `approved` after independent review |
+| `method` | `provider-exact-version-statement` |
+| `candidateReceiptSha256` | The verified `receiptSha256` in the candidate archive |
+| `sourceProfileSha256` | SHA-256 of the canonical learner `source` JSON object, using sorted keys, compact separators, ASCII escapes and no final newline |
+| `completionEvidenceSha256` | SHA-256 of the separate original provider evidence file |
+| `providerEvidenceReference` | A reviewed provider document or support reference that identifies the applicable statement |
+| `providerCompletedAtUtc` | Provider-evidenced completion instant for the exact version, at or after core close and by the first archived interval response |
+| `reviewedAtUtc` | Actual UTC review time, at or after the archived observations |
+
+The approval records the operator's review. A digest identifies bytes. The
+handoff checks those bytes against the approval without authenticating a
+provider signature or interpreting a support statement. Keep the original
+provider evidence available for review.
+
+```sh
+qualification_module=money_maker_3000.intraday_qualification
+learner_config=/ABSOLUTE/PATH/TO/learner-private.json
+candidate=/ABSOLUTE/PATH/TO/archived-candidate.json
+approval=/ABSOLUTE/PATH/TO/exact-version-approval.json
+evidence=/ABSOLUTE/PATH/TO/original-provider-evidence
+
+PYTHONPATH="$repo/src" "$python" -B -s -m "$qualification_module" --check \
+  --config "$learner_config" --candidate "$candidate" --approval "$approval" --evidence "$evidence"
+PYTHONPATH="$repo/src" "$python" -B -s -m "$qualification_module" --publish \
+  --config "$learner_config" --candidate "$candidate" --approval "$approval" --evidence "$evidence"
+```
+
+`--check` verifies the exact archive and approval, active retention, trusted
+session boundaries and both candle grids without writing an inbox. It
+requires the derived 15-minute prices to match the archived native OHLC and
+preserves the minute decimal values. Provider-reported volume is outside the
+matching requirement and remains unused by training. Following successful
+review, `--publish` creates the learner CSV, then publishes its manifest as
+the intake marker. An interrupted run may leave the identical CSV and can be
+retried. Existing bytes must match exactly for reuse.
+
+The manifest records the reviewed local snapshot time. The learner further
+checks each file's modification and metadata change time. A later publication
+is late for the original morning even if the candidate was retrieved before
+it. It can enter future historical intake under its actual availability. The
+handoff remains a manual operator action while eToro's exact-version
+completion evidence is outstanding. The capture and learning LaunchAgents
+do not run this command or promote candidates automatically.
+
 ## Private inputs and state
 
 Prepare an owner-only configuration file and dedicated owner-only inbox, state
