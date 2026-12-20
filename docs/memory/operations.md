@@ -1,0 +1,22 @@
+# Money Maker operations
+
+## 2026-12-20 · Continuous research
+
+These rules apply locally to Money Maker. Keep each source, interval and price
+convention in its own private archive. Validate rights and the exchange calendar
+before intake. Preserve first admissible versions, actual receipts and later
+corrections. The Kibot daily volume window ends at 20:00 New York. A pre-open
+recheck can show stability. H8 still needs evidence of a completed overnight
+volume rebuild.
+
+For the [09:30 Melbourne workflow](../research-morning.md), compare the
+scheduled target with the actual dispatch and receipt times. Launchd can
+coalesce missed triggers after sleep. Record catch-up separately from on-time
+runs. Use [offline replay](../daily-research.md#read-only-replay) to recompute
+the frozen selection and verify the forecast and decision journals without
+adding observations.
+
+Keep [SPY candidates](../spy-evidence.md) outside training and scoring while
+price basis, adjustments or exact-version completion and availability remain
+unresolved. A successful replay cannot qualify the source. The worker stays
+offline and simulation-only. Demo and live execution remain disabled.
