@@ -1,0 +1,89 @@
+# Daily SPY and QQQ intake and forward studies
+
+The [scheduled dispatcher](research-morning.md) uses a separate, two-symbol
+[anonymous guest collector](https://www.kibot.com/api/api-access.html).
+Kibot allows scheduled access to a few daily US stocks or ETFs. Its
+[license](https://www.kibot.com/license.html) allows private model development
+and archival with original notices. Keep bodies, receipts, approval, model
+inputs and reports private. Guest intraday samples exclude SPY and QQQ.
+
+## Operation
+
+From the repository root, run either command with the private store present.
+
+```sh
+PYTHONPATH=src python3.13 -B tools/kibot_daily.py --status
+PYTHONPATH=src python3.13 -B tools/kibot_daily.py --collect
+```
+
+Status replays without network or mutation. Callers that record decisions
+use `locked_status` to keep the archive stable until their writes finish.
+The prefix retrieval time includes any gap filled later than the last row.
+Each row retains its own first observation and latest matching receipt.
+
+Collection issues at most two
+sequential [history requests](https://www.kibot.com/api/history-request.html)
+per invocation. It uses a fixed HTTPS host, system CA bundle, unadjusted
+daily stocks, the literal public guest identity and exact symbol attachment
+filenames. One failure ends the batch. A duplicate within 30 minutes skips
+the symbol, except for a transport failure with a five-second minimum delay.
+Quota or access refusals suspend future acquisitions pending review.
+See the [service limits](https://www.kibot.com/api/rate-limits-and-throttling.html).
+
+The ignored `data/private/market-history/kibot-continuous/` directory requires
+owner-only permissions and an approved `approval.json`. The current approval
+binds nine paths to SHA-256 digests. They cover the frozen calendar and
+protocol, two earlier paired intake receipts, the December learning manifests,
+their provenance and the original notice. Preserve the original archives.
+A missing approval, changed seed or conflicting artifact blocks use. Restoring
+the exact approved files and rerunning collection can finish interrupted
+publication. Never re-pin changed data to make a check pass.
+
+Each capture journal entry binds the previous digest, query range, symbol,
+request and observation clocks and exact ASCII body or failure code. Replay
+checks sequence, digests, private file permissions and data shape. Receipts
+keep duplicate reads and revised observations. The CSV preserves the exact
+December prefix, then each first admissible session through the first gap.
+Revisions never overwrite an earlier vintage. `correctedFields` lists fields
+changed in any later observation. `lateDates` identifies initial receipts at or
+after the next regular open. Missing, pending and non-session rows have
+separate lists. A local receipt dates that version only. No earlier availability
+or irreversibility is assumed. The annual extension requires both the
+[NYSE](https://www.nyse.com/trade/hours-calendars) and
+[Nasdaq](https://www.nasdaq.com/market-activity/stock-market-holiday-schedule)
+schedules before the last reviewed session in 2027.
+
+## Frozen comparisons
+
+The separate offline study store under
+`.local/continuous-20261220/operations/studies/` holds enrollment, origin,
+maturity and scorecard files. The study code independently checks the current
+intake report and original private plans. It does not select training inputs
+or trading actions. Every result is descriptive. After an interruption,
+both studies use actual first receipt times for every required session and
+symbol. Data first received at or after the opening immediately following
+the study window cannot repair a missed evaluation deadline.
+
+- H2 and H3 use the first 60 matched scheduled sessions starting on
+  30 November 2026. The preceding 27 November close anchors the first
+  outcome. The third-lowest overnight and intraday observations and six
+  weakest SPY sessions are computed only on complete coverage. If inputs
+  remain missing by the first following open, withhold the comparison.
+  Corporate-action sensitivity remains withheld pending issuer or exchange
+  evidence for both funds over the entire period.
+- H6 through H8 enroll at the first future common open and take every fifth
+  origin for 60 origins. A group must be bound before the following open.
+  Retain misses and never replace a date. Freeze outcomes five sessions later.
+  The 300-step span extends beyond the current calendar. Extensions must
+  preserve the complete original calendar prefix.
+- [Kibot daily volume](https://www.kibot.com/quality/extended-hours-coverage.html)
+  includes extended and overnight activity. The 20:00 New York cutoff marks
+  the end of the volume window. The next 08:15 New York check can confirm
+  a matching vintage, but the guest endpoint supplies no overnight rebuild
+  marker. H8 cannot score affected down-session observations until that
+  specific completion requirement can be verified prospectively.
+- The comparison requires at least ten observations in each SPY primary group
+  and all scheduled inputs. QQQ is a robustness check. Differences are in
+  percentage points. Central descriptive ranges use 2,000 deterministic
+  circular moving-block resamples of five chronological origins. No
+  inferential significance or profitability claim is made.

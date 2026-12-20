@@ -32,6 +32,18 @@ class ValidatedCandidate:
     body: bytes
 
 
+@dataclass(frozen=True)
+class CandidateGap:
+    """Archive diagnostics only. Deliberately lacks a publishable CSV body."""
+    session: intraday_morning.CoreSession
+    cutoff: datetime
+    receipt_sha: str
+    observed: datetime
+    missing_minutes: int
+    missing_native: int
+    mismatched_native: int
+
+
 def valid_sha(value):
     return type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
@@ -65,23 +77,26 @@ def request_times(metadata, session, now):
     return times[0], times[-1]
 
 
-def ordered_bars(rows, interval, minutes, cap, session, coverage):
+def ordered_bars(rows, interval, minutes, cap, session, coverage, *, diagnostic=False):
     morning = intraday_morning
     duration = timedelta(minutes=minutes)
     expected = (session.closes - session.opens) // duration
-    morning.require(type(rows) is list and len(rows) == expected, "incomplete-candidate-session")
+    morning.require(type(rows) is list and (len(rows) == expected or diagnostic and len(rows) < expected),
+                    "incomplete-candidate-session")
     status = coverage[interval]
     morning.keys(status, "responseBars coreBars expectedCoreBars missingCoreBars", "invalid-candidate-coverage")
     morning.require(all(type(value) is int for value in status.values())
-                    and expected <= status["responseBars"] <= cap
-                    and status["coreBars"] == status["expectedCoreBars"] == expected
-                    and status["missingCoreBars"] == 0, "invalid-candidate-coverage")
+                    and len(rows) <= status["responseBars"] <= cap
+                    and status["coreBars"] == len(rows) and status["expectedCoreBars"] == expected
+                    and status["missingCoreBars"] == expected - len(rows), "invalid-candidate-coverage")
     bars = {}
-    for index, row in enumerate(rows):
+    for row in rows:
         morning.keys(row, "instrumentID fromDate open high low close volume", "invalid-candidate-bar")
         start = morning.utc(row["fromDate"])
         morning.require(type(row["instrumentID"]) is int and row["instrumentID"] == capture.SOURCE["instrumentId"]
-                        and start == session.opens + index * duration, "candidate-bar-grid-or-instrument-mismatch")
+                        and session.opens <= start < session.closes
+                        and (start - session.opens) % duration == timedelta(0)
+                        and (not bars or start > next(reversed(bars))), "candidate-bar-grid-or-instrument-mismatch")
         for field in capture.FIELDS:
             pattern = intraday_learning.VOLUME if field == "volume" else intraday_learning.PRICE
             morning.require(type(row[field]) is str and pattern.fullmatch(row[field]) is not None,
@@ -107,7 +122,7 @@ def session_csv(session, minute_bars):
     return output.getvalue().encode("ascii")
 
 
-def read_candidate(path, capture_calendar_raw, config, now):
+def read_candidate(path, capture_calendar_raw, config, now, *, diagnostic=False):
     morning = intraday_morning
     raw = read_input(path, feed_collection.HTTP_RESPONSE_BODY_CAP, "candidate-file-unavailable")
     record = feed_collection._json(raw)
@@ -143,15 +158,22 @@ def read_candidate(path, capture_calendar_raw, config, now):
     morning.keys(content["sourceBars"], intervals, "invalid-candidate-intervals")
     morning.keys(metadata["coverage"], intervals, "invalid-candidate-coverage")
     minute, native = (
-        ordered_bars(content["sourceBars"][interval], interval, minutes, cap, session, metadata["coverage"])
+        ordered_bars(content["sourceBars"][interval], interval, minutes, cap, session, metadata["coverage"],
+                     diagnostic=diagnostic)
         for interval, minutes, cap in capture.INTERVALS
     )
     comparison = capture._comparison(minute, native)
     morning.keys(metadata["crossCheck"], "alignedNative15mBars exactOhlcMatches exactReportedVolumeMatches",
                  "invalid-candidate-cross-check")
     morning.require(all(type(value) is int for value in metadata["crossCheck"].values())
-                    and metadata["crossCheck"] == comparison
-                    and comparison["alignedNative15mBars"] == comparison["exactOhlcMatches"] == len(native),
+                    and metadata["crossCheck"] == comparison, "candidate-native-and-derived-ohlc-mismatch")
+    missing_minutes, missing_native = (metadata["coverage"][k]["missingCoreBars"]
+                                       for k in ("OneMinute", "FifteenMinutes"))
+    mismatches = comparison["alignedNative15mBars"] - comparison["exactOhlcMatches"]
+    if diagnostic and (missing_minutes or missing_native or mismatches):
+        return CandidateGap(session, cutoff, record["receiptSha256"], observed,
+                            missing_minutes, missing_native, mismatches)
+    morning.require(comparison["alignedNative15mBars"] == comparison["exactOhlcMatches"] == len(native),
                     "candidate-native-and-derived-ohlc-mismatch")
     body = session_csv(session, minute)
     # Check the normalized bytes through the same loader used by the learner.

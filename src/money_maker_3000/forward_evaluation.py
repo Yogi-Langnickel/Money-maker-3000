@@ -24,7 +24,7 @@ def _eligible_model(model, manifest):
 
 def record_predictions(store: EvidenceStore, bars: list, manifest: dict, model_ids: list[str], *,
                        retention: dict, retrieved_at: str, completed_at: str,
-                       replay: bool = False) -> dict:
+                       replay: bool = False, deadline: str | None = None) -> dict:
     """Actual clock owns creation time; caller timestamps can only reduce eligibility.
 
     Only the latest completed endpoint is forecast. Historical loops use replay=True;
@@ -38,8 +38,11 @@ def record_predictions(store: EvidenceStore, bars: list, manifest: dict, model_i
     L._require(completed <= retrieved <= created, 'invalid-observation-availability')
     L._require(0 <= (completed.date()-timestamp(bars[-1].date+'T00:00:00Z').date()).days <= 1, 'completion-before-observation')
     L._require(type(replay) is bool and 1 <= len(model_ids) <= 3 and len(set(model_ids)) == len(model_ids), 'invalid-forward-model-set')
+    cutoff = timestamp(deadline) if deadline is not None else None
     store.authorize(manifest['source'],retention,create=True)
     with store.locked():
+        if cutoff is not None:
+            L._require(timestamp(now()) < cutoff, 'daily-forecast-window-closed')
         available = {r['id']:r['payload'] for r in store.records('model')}
         validate_forward_journal(store)
         forecasts = store.records('forecast')
@@ -75,6 +78,10 @@ def record_predictions(store: EvidenceStore, bars: list, manifest: dict, model_i
                 records.append(original['id']); reused += 1; continue
             state = L._state(bars,len(bars)-1,model['strategy'],model['parameters'])
             support = model['fit']['states'][state]
+            if cutoff is not None:
+                creation = now()
+                created = timestamp(creation)
+                L._require(retrieved <= created < cutoff, 'daily-forecast-window-closed')
             # Completeness is attested by collector metadata; close freshness is bounded.
             genuine = (not replay and manifest['classification'] == 'observed-attested'
                        and created-completed <= timedelta(days=4)
@@ -94,6 +101,8 @@ def record_predictions(store: EvidenceStore, bars: list, manifest: dict, model_i
                                                   ohlc_attested=model['signalFeaturePolicy']['attested'], ohlc_basis=model['signalFeaturePolicy']['basis'])
                 payload['signalFeatureBundleSha256'] = current['sha256']
                 payload['signalFeatureModelBundleSha256'] = model['signalFeatureBundleSha256']
+            if cutoff is not None:
+                L._require(created <= timestamp(now()) < cutoff, 'daily-forecast-window-closed')
             records.append(store.put('forecast',payload)['id'])
         return {'created': len(records)-reused, 'reused': reused, 'forecastIds': records}
 
