@@ -158,6 +158,40 @@ def collect(repo):
     return {"status": "complete" if result.returncode == 0 else "incomplete", "exitCode": result.returncode}
 
 
+def preflight_needed(now, read_status, *, target=None):
+    """Check a validated archive lazily, only between volume closure and the next open."""
+    days = intake.expected(now)
+    morning.require(days and len(days) < len(intake.SESSIONS), "calendar-extension-required")
+    latest = days[-1]
+    next_open = intake.clock(intake.SESSIONS[len(days)], 9, 30)
+    if not intake.clock(latest, 20) <= now < next_open:
+        return False
+
+    report = read_status()
+    morning.require(report["providerSuspended"] is not True, "guest-access-suspended")
+    datasets = report["datasets"]
+    morning.require(report["providerSuspended"] is False and report["latestExpectedDate"] == latest
+                    and report["pendingVolumeDates"] == [] and type(datasets) is dict
+                    and report["status"] in ("ready", "incomplete") and set(datasets) == set(intake.SYMBOLS),
+                    "verify-intake-first")
+    missing_latest = False
+    for entry in datasets.values():
+        missing = entry["missingDates"]
+        # A valid prefix includes at least the first session and stops at its first gap.
+        morning.require(type(missing) is list and missing == [d for d in days[1:] if d in missing],
+                        "verify-intake-first")
+        prefix_end = days[days.index(missing[0]) - 1] if missing else latest
+        morning.require(entry["latestDate"] == prefix_end and (not missing or report["status"] == "incomplete"),
+                        "verify-intake-first")
+        missing_latest |= latest in missing
+    if missing_latest and target is not None:
+        # A crash can leave a durable acquisition without a dispatch receipt.
+        for entry in datasets.values():
+            attempt = entry["lastAttemptAtUtc"]
+            morning.require(attempt is None or morning.utc(attempt) < target, "preflight-already-attempted")
+    return missing_latest
+
+
 def receipt_status(value):
     if any(not isinstance(v, dict) or v.get("status") in ("blocked", "incomplete", "partial")
            for v in value.values()):
@@ -255,18 +289,20 @@ def tick(repo, runtime_sha, *, approved=None):
                 continue
             morning.require(not morning.existing(ops / "STOP"), "operator-stop")
             now = datetime.now(UTC)
+            morning.require(target <= started <= now, "dispatch-clock-regression")
             results = {}
             if name == "preflight":
-                # Most Australian mornings occur before that day's vendor-volume closure.
-                # Do not request an unfinished row or unnecessarily refetch yesterday's.
-                days = intake.expected(now)
-                if days and intake.clock(days[-1], 20) <= now and now - intake.clock(days[-1], 20) < timedelta(hours=6):
-                    try:
+                try:
+                    # Release the archive read lock before the collector takes its exclusive lock.
+                    if preflight_needed(now, lambda: intake.status(repo), target=target):
+                        morning.require(now <= datetime.now(UTC) < target + timedelta(minutes=15),
+                                        "preflight-window-closed")
+                        morning.require(not morning.existing(ops / "STOP"), "operator-stop")
                         results["collection"] = collect(repo)
-                    except Exception as exc:
-                        results["collection"] = _failure(exc)
-                else:
-                    results["collection"] = {"status": "no-new-closed-vintage"}
+                    else:
+                        results["collection"] = {"status": "no-new-closed-vintage"}
+                except Exception as exc:
+                    results["collection"] = _failure(exc)
             else:
                 if name != "morning":
                     try:
@@ -275,12 +311,14 @@ def tick(repo, runtime_sha, *, approved=None):
                         results["collection"] = _failure(exc)
                 results.update(offline(repo, datetime.now(UTC), include_intraday=name == "morning", approved=approved))
             status = receipt_status(results)
+            finished = datetime.now(UTC)
+            morning.require(now <= finished, "dispatch-clock-regression")
             doc = {"version": "research-morning.v1", "runtimeSha": runtime_sha, "slot": name,
                    "dispatch": "launchd" if os.getppid() == 1 and sys.platform == "darwin" else "manual",
                    "preEnrollmentSlot": target < enrolled, "lateBySeconds": max(0, int((now-target).total_seconds())),
                    "missedSlots": missed,
                    "targetUtc": morning.stamp(target), "startedUtc": morning.stamp(now),
-                   "finishedUtc": morning.stamp(datetime.now(UTC)), "status": status, "results": results}
+                   "finishedUtc": morning.stamp(finished), "status": status, "results": results}
             private.write_once(path, learning._canonical(doc))
             summaries.append({"slot": name, "status": status, "receipt": path.name})
         return summaries

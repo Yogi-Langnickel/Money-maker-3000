@@ -1,5 +1,14 @@
 # Money Maker operations
 
+## 2026-12-25 · Holiday preflight
+
+At [09:15 Melbourne](../research-morning.md#weekend-and-holiday-preflight),
+use the reviewed next core open and validated latest-session gaps to decide
+whether to retry after 20:00 New York. The old six-hour limit would skip
+the [Christmas closure](../incidents/2026-12-25-holiday-preflight.md).
+Keep first-observed times and check actual dispatch and receipt evidence
+separately from projected retry opportunities.
+
 ## 2026-12-20 · Continuous research
 
 These rules apply locally to Money Maker. Keep each source, interval and price
