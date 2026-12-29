@@ -1,5 +1,13 @@
 # Money Maker operations
 
+## 2026-12-30 · Prior closes for H2 and H3
+
+Keep [delivery counts and prior-close checks](../kibot-daily.md#reading-the-h2-and-h3-summary)
+separate. The [first outcome](../incidents/2026-12-30-prior-close.md) needs
+regular-session evidence for the original 27 November inputs. A later
+download cannot clear the hold. Preserve all 60 dates and check the
+withheld record after the deadline before interpreting any scorecard.
+
 ## 2026-12-30 · Partial pre-open intake
 
 Check each fund's `dailyProgress` in a blocked [pre-open dispatch](../research-morning.md#final-pre-open-retry).

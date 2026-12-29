@@ -17,6 +17,10 @@ THEORIES = k.STUDY.parent / "daily-theories-20261212/plan.json"
 PLAN = "23cc87ba6d0bad0957eb4610c8c2e29e948460ba23b1aa118070242012d04979"
 TAIL = "f76187e24a573940b34d81fe976faeefcb4f598e9b590cbab08ed18f5706cefd"
 SYMBOLS = k.SYMBOLS
+TAIL_PRIOR = "2026-11-27"
+# Both seed closes need independent regular-session verification. A receipt
+# time or a corrected download cannot clear this protocol-specific hold.
+UNVERIFIED_PRIOR_CLOSES = frozenset(SYMBOLS)
 
 
 def existing(path):
@@ -53,7 +57,7 @@ def fingerprint(series, dates):
 def tail_statistics(bars, dates):
     """H2/H3 are descriptive measures of unadjusted prices on exactly 60 sessions."""
     k.require(len(dates) == 60, "incomplete-tail-inventory")
-    previous = "2026-11-27"
+    previous = TAIL_PRIOR
     overnight, intraday, ranked = [], [], []
     for day in dates:
         spy = bars["SPY"][day]
@@ -86,17 +90,33 @@ def tails(folder, report, bars, at):
     prior = existing(path)
     deadline = k.clock(report["sessions"][60], 9, 30)
     missing = unavailable(report, bars, dates, deadline)
-    available = [d for d in dates if d <= report["latestExpectedDate"] and d in missing]
+    elapsed = [d for d in missing if d <= report["latestExpectedDate"]]
     summary = {"matchedSessions": len(dates)-len(missing), "first": dates[0], "last": dates[-1],
-               "missingElapsed": available, "protocol": TAIL}
+               "missingElapsed": elapsed, "protocol": TAIL}
     if prior and prior["status"] == "withheld":
+        k.require(prior["protocol"] == TAIL and "H2" not in prior and "H3" not in prior,
+                  "invalid-withheld-tail-record")
         return prior
-    if missing and at < deadline:
-        return {**summary, "status": "observing"}
-    if missing:
+
+    absent = [s for s in SYMBOLS if TAIL_PRIOR not in bars[s]]
+    unresolved = [s for s in SYMBOLS if s not in absent and s in UNVERIFIED_PRIOR_CLOSES]
+    if absent or unresolved:
+        summary.update(reason="unverified-prior-close", missingElapsedCount=len(elapsed),
+                       invalidPriorCount=len(unresolved), missingPriorCount=len(absent), excludedCount=0,
+                       priorClose={"date": TAIL_PRIOR, "affectedOutcome": dates[0],
+                                   "unresolvedSymbols": unresolved, "missingSymbols": absent})
+        if prior:
+            # Preserve a conflicting scorecard without returning its results
+            # or preventing independent study bindings.
+            return {**summary, "status": "observing" if at < deadline else "withheld",
+                    "conflictingScorecard": True}
+    if missing or absent or unresolved:
+        if at < deadline:
+            return {**summary, "status": "observing"}
         k.require(not prior, "missing-frozen-tail-inputs")
-        return freeze(path, {**summary, "status": "withheld", "reason": "incomplete-at-next-open"})
-    inputs = {s: fingerprint(bars[s], ["2026-11-27", *dates]) for s in SYMBOLS}
+        summary.setdefault("reason", "incomplete-at-next-open")
+        return freeze(path, {**summary, "status": "withheld"})
+    inputs = {s: fingerprint(bars[s], [TAIL_PRIOR, *dates]) for s in SYMBOLS}
     if prior:
         k.require(prior["protocol"] == TAIL and prior["inputSha256"] == inputs, "tail-input-drift")
         return prior

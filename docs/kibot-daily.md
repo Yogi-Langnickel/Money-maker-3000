@@ -65,10 +65,13 @@ symbol. Data first received at or after the opening immediately following
 the study window cannot repair a missed evaluation deadline.
 
 - H2 and H3 use the first 60 matched scheduled sessions starting on
-  30 November 2026. The preceding 27 November close anchors the first
-  outcome. The third-lowest overnight and intraday observations and six
-  weakest SPY sessions are computed only on complete coverage. If inputs
-  remain missing by the first following open, withhold the comparison.
+  30 November 2026. H2 needs the preceding SPY close. H3 needs both prior
+  closes. The [27 November verification hold](incidents/2026-12-30-prior-close.md)
+  affects the first outcome and prevents both comparisons. Keep the original
+  window through 25 February 2027. Even with all 60 sessions delivered, an
+  unresolved input at 09:30 New York on 26 February freezes a withheld
+  result. Compute the third-lowest overnight and intraday observations and
+  six weakest SPY sessions only if the full inventory passes verification.
   Corporate-action sensitivity remains withheld pending issuer or exchange
   evidence for both funds over the entire period.
 - H6 through H8 enroll at the first future common open and take every fifth
@@ -87,3 +90,15 @@ the study window cannot repair a missed evaluation deadline.
   percentage points. Central descriptive ranges use 2,000 deterministic
   circular moving-block resamples of five chronological origins. No
   inferential significance or profitability claim is made.
+
+### Reading the H2 and H3 summary
+
+`matchedSessions` counts paired deliveries in the frozen window that meet
+the receipt cutoff. `missingElapsed` lists elapsed sessions missing a usable
+delivery by that cutoff. During the hold, `missingElapsedCount` counts those
+dates. `priorClose` separately identifies the affected outcome and lists
+missing and unresolved symbols. `missingPriorCount` counts absent prior bars
+and `invalidPriorCount` counts present bars whose regular-session close remains
+unverified. `excludedCount` stays zero because no date is dropped. A
+`conflictingScorecard` flag requires review of the preserved study file
+before relying on any result.
