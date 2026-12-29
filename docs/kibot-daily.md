@@ -79,6 +79,14 @@ the study window cannot repair a missed evaluation deadline.
   Retain misses and never replace a date. Freeze outcomes five sessions later.
   The 300-step span extends beyond the current calendar. Extensions must
   preserve the complete original calendar prefix.
+- `unverifiedCloses` reports which scheduled origins use disputed seed
+  prices. Each list starts counting from origin 1 and includes future
+  dependencies. The [seed review](incidents/2026-12-30-prior-close.md#exposure-in-h6-and-h7)
+  identifies three closes affecting H6 and one affecting H7. These holds
+  leave all group bindings, maturity records and eligibility checks in place.
+  If a required close remains unresolved at the next core open after the
+  final outcome, withhold the affected comparison for both funds. Continue
+  to evaluate unrelated hypotheses under their own rules.
 - [Kibot daily volume](https://www.kibot.com/quality/extended-hours-coverage.html)
   includes extended and overnight activity. The 20:00 New York cutoff marks
   the end of the volume window. The next 08:15 New York check can confirm
@@ -89,7 +97,10 @@ the study window cannot repair a missed evaluation deadline.
   and all scheduled inputs. QQQ is a robustness check. Differences are in
   percentage points. Central descriptive ranges use 2,000 deterministic
   circular moving-block resamples of five chronological origins. No
-  inferential significance or profitability claim is made.
+  inferential significance or profitability claim is made. A final H6–H8
+  summary reports `scored` for three scored primary comparisons, `partial`
+  for one or two, and `withheld` for none. A partial study gives a partial
+  dispatch receipt unless another lane blocks the run.
 
 ### Reading the H2 and H3 summary
 

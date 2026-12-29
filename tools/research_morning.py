@@ -210,7 +210,7 @@ def receipt_status(value):
     studies = value.get("studies", {})
     if not isinstance(studies, dict):
         return "blocked"
-    if any(isinstance(study, dict) and study.get("status") in ("withheld", "blocked")
+    if any(isinstance(study, dict) and study.get("status") in ("withheld", "blocked", "partial")
            for study in studies.values()):
         return "partial"
     if value.get("daily", {}).get("status") == "waiting-for-vendor-completion":

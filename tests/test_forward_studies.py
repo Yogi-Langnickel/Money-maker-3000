@@ -177,6 +177,160 @@ class Studies(unittest.TestCase):
         with self.assertRaisesRegex(k.Blocked, "drift"):
             check(later)
 
+    def test_disputed_close_windows_follow_the_enrollment_grid(self):
+        # Synthetic rows at lags 266, 248 and 16 before the registered first
+        # origin. Count the scheduled sessions even across an intake gap.
+        dates = []
+        for day, length in (("2025-11-28", 18), ("2025-12-24", 232), ("2026-11-27", 1)):
+            dates.extend((date.fromisoformat(day) + timedelta(days=i)).isoformat() for i in range(length))
+        history = {s: dict.fromkeys(dates) for s in k.SYMBOLS}
+        del history["QQQ"]["2026-11-27"]
+        holds = f.unverified_closes(history, self.first)
+        self.assertEqual(holds, {
+            "H6": {day: {s: list(range(1, count+1)) for s in k.SYMBOLS}
+                   for day, count in [("2025-11-28", 2), ("2025-12-24", 5), ("2026-11-27", 52)]},
+            "H7": {"2026-11-27": {"SPY": [23], "QQQ": [23]}}})
+        shifted = f.unverified_closes(history, self.days[16])
+        self.assertNotIn("H7", shifted)
+        self.assertEqual(shifted["H6"]["2025-11-28"]["SPY"], [1, 2])
+        self.assertEqual(f.unverified_closes(history, self.days[17])["H6"]["2025-11-28"]["SPY"], [1])
+
+    def theory_window(self, volume=False):
+        # Synthetic calendar extension, balanced affected groups. No private
+        # observations or projections of the exchange schedule.
+        days = self.days + [(date(2028, 1, 1)+timedelta(days=i)).isoformat() for i in range(60)]
+        self.report.update(sessions=days, latestExpectedDate=days[315])
+        for s in k.SYMBOLS:
+            for d in days[16:316]:
+                self.bars[s][d] = Bar(s, d, 100, 101, 99, 100, 210, "kibot")
+                self.report["datasets"][s]["firstObservedAtUtc"][d] = k.stamp(k.clock(d, 20))
+        f.enroll(self.folder, self.days, self.at)
+
+        def bound(folder, bars, report, day, deadline, at):
+            arm = ((days.index(day) - 15) // 5) % 2
+            groups = {"H6": arm, "H7": arm, "H8": arm if volume else "excluded"}
+            return {"day": day, "status": "bound", "values": {s: {"groups": groups} for s in k.SYMBOLS}}
+
+        self.enterContext(patch.object(f, "bind", side_effect=bound))
+        return k.clock(days[316], 9, 30)
+
+    def test_theory_holds_wait_for_deadline_and_survive_replay(self):
+        deadline = self.theory_window()
+        path = self.folder / "theory-scorecard.json"
+        with patch.object(f, "outcome", side_effect=AssertionError), patch.object(f, "contrasts", side_effect=AssertionError):
+            early = f.theories(self.folder, self.report, self.bars, deadline-timedelta(microseconds=1))
+            self.assertEqual((early["status"], early["boundOrigins"], early["matured"]), ("observing", 60, 60))
+            self.assertEqual(early["unverifiedCloses"]["H7"]["2026-11-27"]["SPY"], [23])
+            self.assertFalse(path.exists())
+            saved = {p: p.read_bytes() for p in self.folder.iterdir()}
+            final = f.theories(self.folder, self.report, self.bars, deadline)
+        self.assertEqual(final["status"], "withheld")
+        for h in ("H6", "H7"):
+            self.assertEqual(final[h], {"status": "withheld", "reason": "unverified-close"})
+        self.assertEqual(final["H8"]["reason"], "insufficient-primary-group")
+        self.assertEqual(f.existing(path), final)
+        saved[path] = path.read_bytes()
+        with patch.object(f, "UNVERIFIED_SEED_CLOSES", {}), patch.object(f, "final_theories", side_effect=AssertionError):
+            self.assertEqual(f.theories(self.folder, self.report, self.bars, deadline+timedelta(hours=3)), final)
+        self.assertEqual(saved, {p: p.read_bytes() for p in self.folder.iterdir()})
+
+    def test_independent_volume_comparison_survives_close_hold(self):
+        deadline = self.theory_window(volume=True)
+        with patch.object(f, "outcome", wraps=f.outcome) as outcome:
+            result = f.theories(self.folder, self.report, self.bars, deadline)
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual({call.args[0] for call in outcome.call_args_list}, {"H8"})
+        for s in k.SYMBOLS:
+            self.assertEqual(result["H8"][s]["status"], "scored")
+        with patch.object(f, "final_theories", side_effect=AssertionError):
+            self.assertEqual(f.theories(self.folder, self.report, self.bars, deadline), result)
+
+    def test_conflicting_theory_comparison_is_never_returned_or_rewritten(self):
+        deadline = self.theory_window()
+        path = self.folder / "theory-scorecard.json"
+        f.freeze(path, {"plan": f.PLAN, "status": "partial", "H7": {"QQQ": {"difference": 1}}})
+        saved = path.read_bytes()
+        with patch.object(f, "final_theories", side_effect=AssertionError):
+            for when, status in ((deadline-timedelta(seconds=1), "observing"), (deadline, "withheld")):
+                result = f.theories(self.folder, self.report, self.bars, when)
+                self.assertEqual(result["status"], status)
+                self.assertTrue(result["conflictingScorecard"])
+                self.assertNotIn("H7", result)
+                self.assertEqual(path.read_bytes(), saved)
+
+    def test_premature_volume_score_does_not_escape_through_a_partial_card(self):
+        f.enroll(self.folder, self.days, self.at)
+        self.report["latestExpectedDate"] = self.first
+        at = k.clock(self.first, 21)
+        path = self.folder / "theory-scorecard.json"
+        f.freeze(path, {"plan": f.PLAN, "status": "partial", "H6": f.CLOSE_HOLD, "H7": f.CLOSE_HOLD,
+                        "H8": {"SPY": {"status": "scored", "difference": 99}}})
+        saved = path.read_bytes()
+        with patch.object(k, "now", return_value=at):
+            result = f.theories(self.folder, self.report, self.bars, at)
+        self.assertTrue(result["conflictingScorecard"])
+        self.assertEqual((result["boundOrigins"], result["matured"]), (1, 0))
+        self.assertNotIn("H8", result)
+        self.assertEqual(path.read_bytes(), saved)
+
+    def test_replay_checks_inventory_arm_counts_and_volume_without_rescoring(self):
+        deadline = self.theory_window(volume=True)
+        valid = f.theories(self.folder, self.report, self.bars, deadline)
+        self.assertEqual(valid["status"], "partial")
+        path = self.folder / "theory-scorecard.json"
+        saved = path.read_bytes()
+        with (patch.object(f, "outcome", side_effect=AssertionError), patch.object(f, "contrasts", side_effect=AssertionError)):
+            for changes in ({"status": "withheld"}, {"recordedAtUtc": k.stamp(deadline-timedelta(seconds=1))},
+                            {"H7": valid["H8"]}):
+                with self.subTest(changes=changes), tempfile.TemporaryDirectory() as tmp:
+                    folder = Path(tmp).resolve()
+                    f.enroll(folder, self.days, self.at)
+                    f.freeze(folder / path.name, {**valid, **changes})
+                    result = f.theories(folder, self.report, self.bars, deadline)
+                    self.assertTrue(result["conflictingScorecard"])
+                    self.assertNotIn("H8", result)
+
+            bind = f.bind.side_effect
+            for group in ("pending-overnight-rebuild", "excluded"):
+                def altered(*args):
+                    rec = bind(*args)
+                    rec["values"]["SPY"]["groups"]["H8"] = group
+                    return rec
+
+                with (patch.object(f, "bind", side_effect=altered),
+                      patch.object(f, "check_volume", return_value=None),
+                      patch.object(f, "freeze", side_effect=lambda path, value: value)):
+                    result = f.theories(self.folder, self.report, self.bars, deadline)
+                    self.assertTrue(result["conflictingScorecard"])
+                    self.assertNotIn("H8", result)
+            seen = self.report["datasets"]["QQQ"]["firstObservedAtUtc"]
+            seen[self.report["sessions"][315]] = k.stamp(deadline)
+            result = f.theories(self.folder, self.report, self.bars, deadline)
+            self.assertTrue(result["conflictingScorecard"])
+            self.assertNotIn("H8", result)
+        self.assertEqual(path.read_bytes(), saved)
+
+    def test_replay_rejects_invalid_contrast_fields_and_numeric_lookalikes(self):
+        deadline = self.theory_window(volume=True)
+        valid = f.theories(self.folder, self.report, self.bars, deadline)
+        existing = f.existing
+        bad = {"difference": [{}, True, float("inf")], "definedReplicates": [-1, True, 0, 1.5, 2001],
+               "descriptiveBlockRange": [None, "range", [0], [1, 0], [False, 1], [0, float("nan")]],
+               "counts": [[30., 30.]]}
+        for field, values in bad.items():
+            for value in values:
+                spy = {**valid["H8"]["SPY"], field: value}
+                card = {**valid, "H8": {**valid["H8"], "SPY": spy}}
+                with (self.subTest(field=field, value=value), patch.object(f, "existing", side_effect=lambda p:
+                      card if p.name == "theory-scorecard.json" else existing(p)),
+                      patch.object(f, "outcome", side_effect=AssertionError)):
+                    result = f.theories(self.folder, self.report, self.bars, deadline)
+                    self.assertTrue(result["conflictingScorecard"])
+                    self.assertNotIn("H8", result)
+        empty = {"difference": 0, "definedReplicates": 0, "descriptiveBlockRange": None}
+        self.assertTrue(f.valid_contrast(empty))
+        self.assertFalse(f.valid_contrast({**empty, "descriptiveBlockRange": [0, 1]}))
+
     def test_no_retroactive_origin_or_stale_bind(self):
         end = k.clock(self.days[16], 9, 30)
         self.report["status"] = "incomplete"
@@ -205,9 +359,8 @@ class Studies(unittest.TestCase):
     def test_units_and_chronological_block_contrasts(self):
         dates = self.days[:6]
         self.bars["SPY"][dates[-1]] = Bar("SPY", dates[-1], 100, 106, 96, 105, 210, "kibot")
-        outcome = f.outcomes(self.bars["SPY"], dates)
-        self.assertEqual(outcome["H7"], 100)
-        self.assertAlmostEqual(outcome["H8"], 5)
+        self.assertEqual(f.outcome("H7", self.bars["SPY"], dates), 100)
+        self.assertAlmostEqual(f.outcome("H8", self.bars["SPY"], dates), 5)
         pairs = [(i % 2, float(i % 2)) for i in range(60)]
         self.assertEqual(f.contrasts(pairs)["descriptiveBlockRange"], [1, 1])
         with self.assertRaises(k.Blocked):

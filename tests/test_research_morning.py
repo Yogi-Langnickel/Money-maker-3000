@@ -484,6 +484,12 @@ class DispatcherTests(unittest.TestCase):
             self.assertEqual(result["daily"]["newPredictions"], 0)
             self.assertEqual(result["daily"]["nextCheckUtc"], "2026-12-22T01:15:00Z")
 
+    def test_partial_theory_comparison_marks_receipt_partial(self):
+        results = {"studies": {"H2H3": {"status": "scored"}, "H6H7H8": {"status": "partial"}}}
+        self.assertEqual(M.receipt_status(results), "partial")
+        results["daily"] = {"status": "blocked"}
+        self.assertEqual(M.receipt_status(results), "blocked")
+
     def test_replay_blocker_surfaces_and_heterogeneous_studies_are_safe(self):
         waiting = {"status": "waiting-for-vendor-completion", "previousCycleReplay": {"status": "blocked"}}
         self.assertEqual(M.receipt_status({"daily": waiting, "studies": {"version": 1}}), "blocked")

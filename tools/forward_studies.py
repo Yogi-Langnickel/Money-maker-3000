@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 import fcntl
 import json
+from math import isfinite
 import os
 from pathlib import Path
 import random
@@ -21,6 +22,13 @@ TAIL_PRIOR = "2026-11-27"
 # Both seed closes need independent regular-session verification. A receipt
 # time or a corrected download cannot clear this protocol-specific hold.
 UNVERIFIED_PRIOR_CLOSES = frozenset(SYMBOLS)
+# These historical closes differ between the frozen and later vintages.
+# Release each date and fund only by reviewed evidence for the frozen input.
+DISPUTED_SEED_CLOSES = {"2025-11-28": frozenset(SYMBOLS), "2025-12-24": frozenset(SYMBOLS),
+                        TAIL_PRIOR: UNVERIFIED_PRIOR_CLOSES}
+UNVERIFIED_SEED_CLOSES = DISPUTED_SEED_CLOSES
+HYPOTHESES = ("H6", "H7", "H8")
+CLOSE_HOLD = {"status": "withheld", "reason": "unverified-close"}
 
 
 def existing(path):
@@ -235,27 +243,115 @@ def check_volume(folder, rec, report, nxt, at):
     return reason
 
 
-def outcomes(bars, dates):
+def unverified_closes(bars, first, disputed=None):
+    """One-based scheduled origins exposed to each unresolved seed close."""
+    disputed = UNVERIFIED_SEED_CLOSES if disputed is None else disputed
+    holds = {}
+    for s in SYMBOLS:
+        # Include scheduled sessions before enrollment even during an intake
+        # gap. An absent disputed seed row cannot clear its own hold.
+        history = sorted(d for d in set(bars[s]) | set(k.SESSIONS) | set(DISPUTED_SEED_CLOSES) if d < first)
+        for day, symbols in disputed.items():
+            if s not in symbols:
+                continue
+            lag = len(history) - history.index(day)
+            for n in range(1, 61):
+                offset = lag + 5 * (n - 1)
+                if offset <= 272:
+                    holds.setdefault("H6", {}).setdefault(day, {}).setdefault(s, []).append(n)
+                if offset == 126:
+                    holds.setdefault("H7", {}).setdefault(day, {}).setdefault(s, []).append(n)
+    return holds
+
+
+def outcome(h, bars, dates):
     close = [bars[d].close for d in dates]
-    return {"H6": 100 * pstdev([y/x-1 for x, y in zip(close, close[1:])]),
-            "H7": 100 * int(close[-1] > close[0]), "H8": 100 * (close[-1]/close[0]-1)}
+    if h == "H6":
+        return 100 * pstdev([y/x-1 for x, y in zip(close, close[1:])])
+    if h == "H7":
+        return 100 * int(close[-1] > close[0])
+    k.require(h == "H8", "unknown-hypothesis")
+    return 100 * (close[-1]/close[0]-1)
+
+
+def comparison_plan(records, holds):
+    """Derive eligibility without inspecting any outcome, including on replay."""
+    k.require(len(records) == 60, "incomplete-theory-inventory")
+    result = {}
+    for h in HYPOTHESES:
+        if h in holds:
+            result[h] = CLOSE_HOLD.copy()
+            continue
+        result[h] = {}
+        for s in SYMBOLS:
+            groups = [rec["values"][s]["groups"][h] for rec in records]
+            counts = [groups.count(arm) for arm in (1, 0)]
+            if s == "SPY" and min(counts) < 10:
+                result[h] = {"status": "withheld", "reason": "insufficient-primary-group"}
+                break
+            eligible = min(counts) > 0 and "pending-overnight-rebuild" not in groups
+            if s == "SPY" and not eligible:
+                result[h] = {"status": "withheld", "reason": "missing-inputs"}
+                break
+            result[h][s] = {"counts": counts, "status": "scored" if eligible else "withheld"}
+    scored = sum("SPY" in comparison for comparison in result.values())
+    result["status"] = "scored" if scored == len(HYPOTHESES) else "partial" if scored else "withheld"
+    return result
 
 
 def final_theories(records, bars, sessions):
-    result = {}
-    for h in ("H6", "H7", "H8"):
-        result[h] = {}
+    result = comparison_plan(records, unverified_closes(bars, sessions[0]))
+    for h in HYPOTHESES:
         for s in SYMBOLS:
-            pairs = [(rec["values"][s]["groups"][h], outcomes(bars[s], sessions[i:i+6])[h])
-                     for i, rec in zip(range(0, 300, 5), records)]
-            if s == "SPY" and min(sum(g == arm for g, x in pairs) for arm in (1, 0)) < 10:
-                result[h] = {"status": "withheld", "reason": "insufficient-primary-group"}
-                break
-            result[h][s] = contrasts(pairs)
-            if s == "SPY" and result[h][s]["status"] == "withheld":
-                result[h] = {"status": "withheld", "reason": "missing-inputs"}
-                break
+            if result[h].get(s, {}).get("status") == "scored":
+                pairs = [(rec["values"][s]["groups"][h], outcome(h, bars[s], sessions[i:i+6]))
+                         for i, rec in zip(range(0, 300, 5), records)]
+                result[h][s] = contrasts(pairs)
     return result
+
+
+def valid_contrast(entry):
+    def numeric(value):
+        return type(value) in (int, float) and isfinite(value)
+
+    n = entry["definedReplicates"]
+    bounds = entry["descriptiveBlockRange"]
+    if not numeric(entry["difference"]) or type(n) is not int or not 0 <= n <= 2000:
+        return False
+    if n == 0:
+        return bounds is None
+    return (isinstance(bounds, list) and len(bounds) == 2 and all(map(numeric, bounds))
+            and bounds[0] <= bounds[1])
+
+
+def consistent_scorecard(prior, summary, records, missing, at, deadline, bars):
+    """Check the sealed inventory and allowed result fields without rescoring."""
+    try:
+        recorded = datetime.fromisoformat(prior["recordedAtUtc"])
+        original = prior["unverifiedCloses"]
+        if k.encode(original) != k.encode(summary["unverifiedCloses"]) and k.encode(original) != k.encode(
+                unverified_closes(bars, summary["first"], DISPUTED_SEED_CLOSES)):
+            return False
+        if recorded > at or (original and recorded < deadline) or recorded < k.clock(summary["last"], 20):
+            return False
+        expected = {**summary, "plan": PLAN, "recordedAtUtc": k.stamp(recorded), "unverifiedCloses": original}
+        if missing or summary["matured"] < 60:
+            return recorded >= deadline and k.encode(prior) == k.encode({
+                **expected, "status": "withheld", "reason": "missing-or-late-origins-or-outcomes",
+                "missingAtDeadline": missing})
+        # A later release cannot promote a comparison withheld at its deadline.
+        plan = comparison_plan(records, original)
+        for h in HYPOTHESES:
+            for s in SYMBOLS:
+                if plan[h].get(s, {}).get("status") == "scored":
+                    entry = prior[h][s]
+                    if not valid_contrast(entry):
+                        return False
+                    for key in ("difference", "definedReplicates", "descriptiveBlockRange"):
+                        plan[h][s][key] = entry[key]
+        return k.encode(prior) == k.encode({**expected, **plan})
+    except (KeyError, ValueError, TypeError, OverflowError):
+        return False
 
 
 def theories(folder, report, bars, at):
@@ -285,22 +381,29 @@ def theories(folder, report, bars, at):
                 "received": {s: report["datasets"][s]["firstObservedAtUtc"][days[i+5]] for s in SYMBOLS}})
             matured += 1
     missed = [rec["day"] for rec in records if rec["status"] == "missed"]
+    holds = unverified_closes(bars, days[0])
     summary = {"first": days[0], "boundOrigins": len(records)-len(missed), "missedOrigins": missed,
+               "unverifiedCloses": holds,
                "matured": matured, "H8Unverified": volume,
                "H8Blocker": "verified-overnight-volume-rebuild-required-before-next-open",
                "differenceUnits": "percentage-points",
                "calendarExtensionRequired": len(days) < 302, "last": days[300] if len(days) >= 301 else None}
     final = folder / "theory-scorecard.json"
     prior = existing(final)
-    if prior:
+    waiting = deadline is None or (at < deadline and (matured < 60 or bool(holds)))
+    if prior is not None:
         k.require(prior["plan"] == PLAN, "theory-plan-drift")
+        # Never expose a conflicting score, even from a valid sealed file.
+        if waiting or not consistent_scorecard(prior, summary, records, missing, at, deadline, bars):
+            return {**summary, "status": "observing" if waiting else "withheld",
+                    "reason": "conflicting-theory-scorecard", "conflictingScorecard": True}
         return prior
-    if deadline is None or (matured < 60 and at < deadline):
+    if waiting:
         return {**summary, "status": "observing"}
     result = {"status": "withheld", "reason": "missing-or-late-origins-or-outcomes",
               "missingAtDeadline": missing}
     if matured == 60 and not missing:
-        result = {"status": "scored", **final_theories(records, bars, days)}
+        result = final_theories(records, bars, days)
     return freeze(final, {**summary, **result, "plan": PLAN, "recordedAtUtc": k.stamp(at)})
 
 
