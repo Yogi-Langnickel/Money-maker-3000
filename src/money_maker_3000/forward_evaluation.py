@@ -225,6 +225,41 @@ def _repair_reference(store, checkpoint, policy):
                 'modelId':p['incumbentId'],'checkpointId':checkpoint['id'],'source':p['source'],'retention':p['retention']})
 
 
+def checkpoint_inputs(store: EvidenceStore, incumbent_id: str, challenger_id: str):
+    """Read latest eligible pairs under the caller's validated journal lock."""
+    return paired_inputs(store.records('score'), availability_events(store), incumbent_id, challenger_id)
+
+
+def paired_inputs(records, availability, incumbent_id, challenger_id):
+    """Apply the frozen matching rule to a validated score and availability snapshot."""
+    latest={}
+    for r in records:
+        p=r['payload']
+        if p['modelId'] in (incumbent_id,challenger_id):
+            key=(p['modelId'],p['asOfDate'])
+            if key not in latest or latest[key]['payload']['revision']<p['revision']:
+                latest[key]=r
+    # Latest revisions are chosen BEFORE eligibility, so an ineligible correction
+    # can never fall back to an older favourable score.
+    def eligible(d):
+        if any((m,d) not in latest for m in (incumbent_id,challenger_id)):
+            return False
+        scores=[latest[(m,d)]['payload'] for m in (incumbent_id,challenger_id)]
+        return (all(x['evidenceType']=='genuine-forward' and not x['featureRowsRevised']
+                    and availability.get(x['forecastId'],{}).get('payload',{}).get('state')!='unavailable' for x in scores)
+                and scores[0]['outcomeRowsSha256']==scores[1]['outcomeRowsSha256'])
+    common=sorted({d for m,d in latest if m==incumbent_id}&{d for m,d in latest if m==challenger_id})
+    usable=[d for d in common if eligible(d)]
+    return latest, availability, usable
+
+
+def checkpoint_evidence(latest, availability, dates, incumbent_id, challenger_id):
+    evidence=[latest[(m,d)]['id'] for d in dates for m in (incumbent_id,challenger_id) if (m,d) in latest]
+    event_ids=sorted({availability[latest[(m,d)]['payload']['forecastId']]['id'] for d in dates for m in (incumbent_id,challenger_id)
+                      if (m,d) in latest and latest[(m,d)]['payload']['forecastId'] in availability})
+    return evidence, event_ids
+
+
 def evaluate_checkpoint(store: EvidenceStore, protocol_id: str, incumbent_id: str, challenger_id: str,
                         *, source: str, retention: dict) -> dict:
     retention_check(source,retention)
@@ -246,32 +281,13 @@ def evaluate_checkpoint(store: EvidenceStore, protocol_id: str, incumbent_id: st
         pair=sorted([r for r in prior if r['payload']['incumbentId']==incumbent_id and r['payload']['challengerId']==challenger_id],key=lambda r:r['payload']['revision'])
         L._require(pair or len({(r['payload']['incumbentId'],r['payload']['challengerId']) for r in prior})<policy['maxComparisons'],'checkpoint-comparison-budget-exhausted')
         validate_forward_journal(store)
-        latest={}
-        for r in store.records('score'):
-            p=r['payload']
-            if p['modelId'] in (incumbent_id,challenger_id):
-                key=(p['modelId'],p['asOfDate'])
-                if key not in latest or latest[key]['payload']['revision']<p['revision']:
-                    latest[key]=r
-        # Latest revisions are chosen BEFORE eligibility, so an ineligible correction
-        # can never fall back to an older favourable score.
-        availability=availability_events(store)
-        def eligible(d):
-            if any((m,d) not in latest for m in (incumbent_id,challenger_id)):
-                return False
-            scores=[latest[(m,d)]['payload'] for m in (incumbent_id,challenger_id)]
-            return (all(x['evidenceType']=='genuine-forward' and not x['featureRowsRevised']
-                        and availability.get(x['forecastId'],{}).get('payload',{}).get('state')!='unavailable' for x in scores)
-                    and scores[0]['outcomeRowsSha256']==scores[1]['outcomeRowsSha256'])
-        common=sorted({d for m,d in latest if m==incumbent_id}&{d for m,d in latest if m==challenger_id})
-        usable=[d for d in common if eligible(d)]
+        latest, availability, usable = checkpoint_inputs(store, incumbent_id, challenger_id)
         if not pair and len(usable)<policy['checkpointCompleted']:
             return {'status':'inconclusive','reason':'awaiting-fixed-checkpoint','completedPairs':len(usable),'requiredPairs':policy['checkpointCompleted']}
         dates=pair[0]['payload']['checkpointDates'] if pair else usable[:policy['checkpointCompleted']]
-        evidence=[latest[(m,d)]['id'] for d in dates for m in (incumbent_id,challenger_id) if (m,d) in latest]
-        event_ids=sorted({availability[latest[(m,d)]['payload']['forecastId']]['id'] for d in dates for m in (incumbent_id,challenger_id)
-                          if (m,d) in latest and latest[(m,d)]['payload']['forecastId'] in availability})
-        complete=all(eligible(d) for d in dates)
+        evidence, event_ids = checkpoint_evidence(latest, availability, dates, incumbent_id, challenger_id)
+        completed = sum(d in usable for d in dates)
+        complete = completed == len(dates)
         if pair and pair[-1]['payload']['scoreIds']==evidence and pair[-1]['payload']['availabilityEventIds']==event_ids:
             _repair_reference(store,pair[-1],policy)
             return pair[-1]
@@ -283,7 +299,7 @@ def evaluate_checkpoint(store: EvidenceStore, protocol_id: str, incumbent_id: st
             threshold=policy['minimumUsefulImprovement']
             verdict='supported' if interval['lower']>threshold else 'rejected' if interval['upper']<threshold else 'inconclusive'
         payload={'version':'forward-checkpoint.v1','protocolId':protocol_id,'incumbentId':incumbent_id,'challengerId':challenger_id,
-            'createdAt':now(),'completedPairs':sum(eligible(d) for d in dates),'fixedDateCount':len(dates),'currentEligiblePairs':sum(eligible(d) for d in dates),'scoreIds':evidence,'availabilityEventIds':event_ids,'pairingComplete':complete,
+            'createdAt':now(),'completedPairs':completed,'fixedDateCount':len(dates),'currentEligiblePairs':completed,'scoreIds':evidence,'availabilityEventIds':event_ids,'pairingComplete':complete,
             'status':verdict,'interval':interval,'minimumUsefulImprovement':policy['minimumUsefulImprovement'],
             'retention':retention,'source':source,'replacementEnabled':True,'revision':len(pair),'supersedes':pair[-1]['id'] if pair else None,
             'checkpointDates':dates,'reason':'fixed-research-comparison-no-trading' if complete else 'original-checkpoint-evidence-unavailable-or-revised'}

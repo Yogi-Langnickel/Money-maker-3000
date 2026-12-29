@@ -1,5 +1,12 @@
 # Money Maker operations
 
+## 2026-12-30 · Daily model handoff
+
+Read [active comparisons and the predecessor decision](../daily-research.md#reading-a-model-handoff)
+separately. Verify each challenger ID on retry and replay. Preserve the
+original journals and receipts if a [handoff check](../incidents/2026-12-30-daily-handoff.md)
+fails. Only a published comparison can justify advancing the experiment.
+
 ## 2026-12-30 · Prior closes for H2 and H3
 
 Keep [delivery counts and prior-close checks](../kibot-daily.md#reading-the-h2-and-h3-summary)

@@ -52,11 +52,13 @@ class DailyResearchTests(unittest.TestCase):
         (folder / "report.json").write_bytes(L._canonical(
             dict(version=plan["version"], planSha256=folder.name, modelSha256=artifact["sha256"])))
 
-    def snapshot(self, latest):
+    def snapshot(self, latest, *, rising=False):
         days = [d for d in self.days if d <= latest]
         lines = ["symbol,date,open,high,low,close,volume,source"]
         for i, d in enumerate(days):
             v = round(100 + 5 * math.sin(i/5), 3)
+            if rising and d > "2026-12-18":
+                v = 110 + self.forward.index(d) - self.forward.index("2026-12-18") - 1
             lines.append(f"SPY,{d},{v},{v},{v},{v},1,kibot")
         csv, manifest = self.root / "bars.csv", self.root / "manifest.json"
         csv.write_bytes(("\n".join(lines)+"\n").encode())
@@ -106,6 +108,8 @@ class DailyResearchTests(unittest.TestCase):
         self.assertEqual(before, sorted(self.store.rglob("*")))
         self.assertEqual(result["shadow"]["segments"], replay["shadow"]["segments"])
         self.assertEqual(result["forward"], replay["forward"])
+        self.assertEqual(result["checkpoints"], replay["checkpoints"])
+        self.assertNotIn("predecessor", replay)
         self.snapshot("2026-12-28")
         self.run_cycle()
         self.snapshot("2026-12-29")
@@ -159,26 +163,109 @@ class DailyResearchTests(unittest.TestCase):
         self.assertEqual(previous["predictions"]["created"], 0)
         self.assertEqual(self.run_cycle()["status"], "blocked")
 
-    def test_completed_checkpoint_creates_one_successor_and_replays_both(self):
-        self.snapshot("2026-12-11")
+    def _handoff(self, rising):
+        from tools.kibot_daily import EARLY, SESSIONS
+
+        self.days = [day for day in self.days if day < SESSIONS[0]] + SESSIONS
+        self.forward = self.report["sessions"] = SESSIONS
+        self.report["earlyCloseDates"] = EARLY
+        days = SESSIONS[SESSIONS.index("2026-12-18"):]
+        self.snapshot(days[0])
         initial, = self.run_cycle()["results"]
-        start = date.fromisoformat(self.days[-1])
-        more = [(start+timedelta(days=i)).isoformat() for i in range(1, 90)
-                if (start+timedelta(days=i)).weekday() < 5]
-        self.days.extend(more)
-        self.forward.extend(more)
-        self.snapshot(more[-2])
-        # The statistical gate itself has separate deterministic tests. Here force
-        # a completed pair set to exercise the coordinator handoff only.
-        with patch.object(D.forward, "evaluate_checkpoint", return_value={
-                "status": "rejected", "completedPairs": 60}):
-            successor, = self.run_cycle()["results"]
-            retry, = self.run_cycle()["results"]
-        self.assertNotEqual(initial["experimentId"], successor["experimentId"])
-        self.assertEqual(successor["experimentId"], retry["experimentId"])
-        self.assertEqual(retry["shadow"]["newDecisions"], 0)
+        ids = [model["id"] for model in initial["models"]]
+        store = D.research.EvidenceStore(self.store / f"SPY-{self.strategy}")
+        # Publish the other 59 generated forecasts without running a simulation
+        # on each date. The real scorer and both comparisons run at handoff.
+        for i in range(1, 60):
+            self.snapshot(days[i], rising=rising)
+            bars, manifest = D._input(self.report, "SPY", False)
+            D.forward.record_predictions(
+                store, bars, manifest, ids, retention=D.RETENTION,
+                retrieved_at=self.report["datasets"]["SPY"]["retrievedAtUtc"],
+                completed_at=D._ny(days[i], "20:00").isoformat(), deadline=D._ny(days[i+1], "09:30").isoformat())
+        self.snapshot(days[64], rising=rising)
+        if not rising:
+            self._check_interrupted_checkpoint(store, ids)
+        successor, = self.run_cycle()["results"]
+        files = {p: p.read_bytes() for p in store.root.glob("*.json")}
+        retry, = self.run_cycle()["results"]
         replay, = self.run_cycle(True)["results"]
-        self.assertEqual(replay["experimentId"], successor["experimentId"])
+        self.assertEqual(files, {p: p.read_bytes() for p in store.root.glob("*.json")})
+        self.assertEqual((retry["predictions"]["created"], retry["shadow"]["newDecisions"]), (0, 0))
+        self.assertNotEqual(initial["experimentId"], successor["experimentId"])
+        active = [model["id"] for model in successor["models"]]
+        for row in (successor, retry, replay):
+            self.assertEqual(row["experimentId"], successor["experimentId"])
+            self.assertEqual(row["modelDisposition"], "retained")
+            self.assertEqual(row["referenceModelId"], active[0])
+            self.assertEqual(row["checkpoints"], [{"challengerId": identity, "status": "inconclusive",
+                             "completedPairs": 0, "reason": "awaiting-fixed-checkpoint"} for identity in active[1:]])
+            self.assertEqual(row["predecessor"], successor["predecessor"])
+        prior = successor["predecessor"]
+        self.assertEqual(prior["experimentId"], initial["experimentId"])
+        self.assertEqual(prior["incumbentModelId"], ids[0])
+        self.assertEqual(prior["modelDisposition"], "replaced" if rising else "retained")
+        self.assertEqual(prior["referenceModelId"], ids[2] if rising else ids[0])
+        self.assertEqual([(c["challengerId"], c["completedPairs"], c["status"]) for c in prior["checkpoints"]],
+                         [(ids[1], 60, "rejected"), (ids[2], 60, "supported" if rising else "inconclusive")])
+        return store, prior, days
+
+    def _check_interrupted_checkpoint(self, store, ids):
+        bars, manifest = D._input(self.report, "SPY", False)
+        D.forward.score_matured(store, bars, manifest, retention=D.RETENTION,
+                                retrieved_at=self.report["datasets"]["SPY"]["retrievedAtUtc"])
+        protocol = store.records("experiment")[0]["payload"]["protocolId"]
+        saved = D.forward.evaluate_checkpoint(store, protocol, ids[0], ids[1], source=D.SOURCE, retention=D.RETENTION)
+        valid = saved["payload"]
+        self.assertEqual(valid["status"], "rejected")
+        (store.root / f"checkpoint-{saved['id']}.json").unlink()
+        # Rehash each invalid record so ordinary content-address checks still pass.
+        for status, low, high in (("supported", .01, .03), ("inconclusive", -.05, .05)):
+            interval = dict(valid["interval"], lower=low, upper=high, meanImprovement=(low+high)/2)
+            bad = store.put("checkpoint", dict(valid, status=status, interval=interval))
+            before = {p: p.read_bytes() for p in store.root.glob("*.json")}
+            for replay in (True, False):
+                self.assertEqual(self.run_cycle(replay)["blocked"][0]["reason"], "daily-checkpoint-interval-drift")
+                self.assertEqual(before, {p: p.read_bytes() for p in store.root.glob("*.json")})
+            (store.root / f"checkpoint-{bad['id']}.json").unlink()
+        for change in ({"revision": False}, {"completedPairs": 60.0}, {"reason": "checkpoint-publication-pending"}):
+            bad = store.put("checkpoint", {**valid, **change})
+            for replay in (True, False):
+                self.assertEqual(self.run_cycle(replay)["blocked"][0]["reason"], "daily-invalid-checkpoint-summary")
+            (store.root / f"checkpoint-{bad['id']}.json").unlink()
+        bad = store.put("checkpoint", dict(valid, scoreIds=valid["scoreIds"][::-1]))
+        self.assertEqual(self.run_cycle()["blocked"][0]["reason"], "daily-checkpoint-evidence-drift")
+        (store.root / f"checkpoint-{bad['id']}.json").unlink()
+        store.put("checkpoint", valid)
+
+    def test_retained_handoff_requires_both_predecessor_checkpoints(self):
+        store, prior, days = self._handoff(False)
+        self.snapshot(days[65])
+        later, = self.run_cycle()["results"]
+        self.assertEqual(later["predecessor"], prior)
+        protocols = {r["id"]: r["payload"] for r in store.records("protocol")}
+        attempts = sorted(store.records("experiment"), key=lambda r: protocols[r["payload"]["protocolId"]]["createdAt"])
+        protocols[attempts[-1]["payload"]["protocolId"]]["incumbentModelSha256"] = "0"*64
+        predecessor_model = D.forward.registered_models(store)[prior["incumbentModelId"]]
+        with store.locked(read_only=True), self.assertRaisesRegex(L.LearningError, "daily-incorrect-incumbent"):
+            D._lineage(store, protocols, attempts, predecessor_model)
+        first = prior["checkpoints"][0]["challengerId"]
+        checkpoint, = [r for r in store.records("checkpoint") if r["payload"]["challengerId"] == first]
+        (store.root / f"checkpoint-{checkpoint['id']}.json").unlink()
+        with store.locked(read_only=True):
+            partial = D._comparison(store, attempts[0])["checkpoints"]
+        self.assertEqual(partial[0]["challengerId"], first)
+        self.assertEqual(partial[0]["reason"], "checkpoint-publication-pending")
+        self.assertEqual(partial[1], prior["checkpoints"][1])
+        self.assertEqual(self.run_cycle(True)["blocked"][0]["reason"], "daily-incomplete-predecessor")
+
+    def test_replaced_handoff_requires_matching_reference(self):
+        store, prior, _ = self._handoff(True)
+        event, = [r for r in store.records("reference") if r["payload"].get("type") == "incumbent-replacement"]
+        (store.root / f"reference-{event['id']}.json").unlink()
+        self.assertEqual(self.run_cycle(True)["blocked"][0]["reason"], "daily-missing-replacement")
+        store.put("reference", dict(event["payload"], modelId=prior["incumbentModelId"]))
+        self.assertEqual(self.run_cycle()["blocked"][0]["reason"], "daily-invalid-reference")
 
     def test_open_deadline_checked_in_writer_at_creation_and_publication(self):
         self.snapshot("2026-12-11")

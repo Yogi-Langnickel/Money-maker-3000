@@ -195,33 +195,123 @@ def _shadow(store, forecasts, models, bars, report, entry, replay, active_ids):
             "limitation": "disjoint-first-vintage-diagnostics-only-no-autonomous-checkpoint"}
 
 
-def _checkpoint(store, experiment, replay):
+def _verify_checkpoints(store, experiments):
+    """Verify the original paired evidence of every revision before any reference repair."""
+    records = store.records("checkpoint")
+    if not records:
+        return
+    rosters = {e["payload"]["protocolId"]: [m["id"] for m in e["payload"]["models"]] for e in experiments}
+    scores = {r["id"]: r for r in store.records("score")}
+    forward.availability_events(store)  # Validate event chains before checking individual revisions.
+    events = {r["id"]: r for r in store.records("reference") if r["payload"].get("type") == "outcome-availability"}
+    for record in records:
+        c = record["payload"]
+        reason = ("fixed-research-comparison-no-trading" if c["pairingComplete"]
+                  else "original-checkpoint-evidence-unavailable-or-revised")
+        require(type(c["revision"]) is int and c["revision"] >= 0 and type(c["completedPairs"]) is int
+                and c["reason"] == reason, "daily-invalid-checkpoint-summary")
+        incumbent, challenger = c["incumbentId"], c["challengerId"]
+        ids = rosters[c["protocolId"]]
+        require(incumbent == ids[0] and challenger in ids[1:], "daily-invalid-comparison")
+        # Record IDs identify the evidence set even when publication timestamps coincide.
+        bound = [scores[key] for key in c["scoreIds"]]
+        available = {events[key]["payload"]["forecastId"]: events[key] for key in c["availabilityEventIds"]}
+        created = research.timestamp(c["createdAt"])
+        require(len(bound) == 120 and all(research.timestamp(r["payload"]["createdAt"]) <= created for r in bound)
+                and all(research.timestamp(r["payload"]["recordedAt"]) <= created for r in available.values()),
+                "daily-checkpoint-evidence-drift")
+        latest, _, usable = forward.paired_inputs(bound, available, incumbent, challenger)
+        dates = c["checkpointDates"]
+        evidence = forward.checkpoint_evidence(latest, available, dates, incumbent, challenger)
+        require(evidence == (c["scoreIds"], c["availabilityEventIds"]) and c["completedPairs"] == len(usable)
+                and (c["revision"] > 0 or dates == usable), "daily-checkpoint-evidence-drift")
+        if c["pairingComplete"]:
+            differences = [latest[incumbent, d]["payload"]["brier"] - latest[challenger, d]["payload"]["brier"]
+                           for d in dates]
+            expected = forward.paired_block_interval(differences)
+            require(learning._canonical(c["interval"]) == learning._canonical(expected),
+                    "daily-checkpoint-interval-drift")
+
+
+def _comparison(store, experiment, *, pending_repair=False):
+    """Read one protocol under the journal lock, including unpublished pair counts."""
     payload = experiment["payload"]
-    ids = [ref["id"] for ref in payload["models"]]
-    require(len(ids) >= 2, "daily-no-complete-candidate-grid")
-    checkpoints = []
-    if not replay:
-        for challenger in ids[1:]:
-            value = forward.evaluate_checkpoint(store, payload["protocolId"], ids[0], challenger,
-                                                source=SOURCE, retention=RETENTION)
-            checkpoints.append(value.get("payload", value))
-    with store.locked(read_only=True):
-        records = {r["id"]: r["payload"] for r in store.records("checkpoint")}
-        forward.validate_checkpoint_records(store, forward.registered_models(store))
-        references = [r["payload"] for r in store.records("reference")
-                      if "checkpointId" in r["payload"] and r["payload"]["protocolId"] == payload["protocolId"]]
-        references.sort(key=lambda r: records[r["checkpointId"]]["createdAt"])
-        if replay:
-            for challenger in ids[1:]:
-                chain = [c for c in records.values() if c["challengerId"] == challenger]
-                if chain:
-                    checkpoints.append(max(chain, key=lambda p: p["revision"]))
-    reference = references[-1]["modelId"] if references else ids[0]
-    require(reference in ids, "daily-invalid-reference")
-    summary = [{"challengerId": ids[i+1], **{k: c[k] for k in
-                ("status", "completedPairs", "interval", "reason", "revision") if k in c}}
-               for i, c in enumerate(checkpoints)]
-    return reference, summary
+    incumbent, *challengers = [ref["id"] for ref in payload["models"]]
+    require(challengers, "daily-no-complete-candidate-grid")
+    protocol = payload["protocolId"]
+    records = {r["id"]: r["payload"] for r in store.records("checkpoint") if r["payload"]["protocolId"] == protocol}
+    require(all(c["incumbentId"] == incumbent and c["challengerId"] in challengers for c in records.values()),
+            "daily-invalid-comparison")
+    summary = []
+    for challenger in challengers:
+        latest, availability, usable = forward.checkpoint_inputs(store, incumbent, challenger)
+        chain = [c for c in records.values() if c["challengerId"] == challenger]
+        if chain:
+            c = max(chain, key=lambda item: item["revision"])
+            dates = c["checkpointDates"]
+            evidence = forward.checkpoint_evidence(latest, availability, dates, incumbent, challenger)
+            require(evidence == (c["scoreIds"], c["availabilityEventIds"])
+                    and c["completedPairs"] == sum(day in usable for day in dates)
+                    and (c["revision"] > 0 or dates == usable[:60]), "daily-checkpoint-evidence-drift")
+        else:
+            c = {"status": "inconclusive", "completedPairs": min(len(usable), 60),
+                 "reason": "awaiting-fixed-checkpoint" if len(usable) < 60 else "checkpoint-publication-pending"}
+        summary.append({"challengerId": challenger, **{k: c[k] for k in
+                        ("status", "completedPairs", "interval", "reason", "revision") if k in c}})
+
+    references = [r["payload"] for r in store.records("reference")
+                  if "checkpointId" in r["payload"] and r["payload"]["protocolId"] == protocol]
+    replacements = [r for r in references if r["type"] == "incumbent-replacement"]
+    retractions = [r for r in references if r["type"] == "replacement-retracted-after-correction"]
+    require(len(references) == len(replacements) + len(retractions) and len(retractions) <= len(replacements) <= 1,
+            "daily-invalid-reference")
+    reference = incumbent
+    if replacements:
+        event, = replacements
+        owner = records[event["checkpointId"]]
+        require(owner["status"] == "supported" and event["modelId"] == owner["challengerId"]
+                and event["previousModelId"] == incumbent, "daily-invalid-reference")
+        reference = event["modelId"]
+        if retractions:
+            reversal, = retractions
+            correction = records[reversal["checkpointId"]]
+            require(reversal["modelId"] == incumbent and correction["challengerId"] == reference
+                    and correction["status"] != "supported" and correction["revision"] > owner["revision"],
+                    "daily-invalid-reference")
+            reference = incumbent
+        elif not pending_repair:
+            require(any(c["challengerId"] == reference and c["status"] == "supported" for c in summary),
+                    "daily-invalid-reference")
+    elif not pending_repair:
+        require(all(c["status"] != "supported" for c in summary), "daily-missing-replacement")
+    return {"experimentId": experiment["id"], "incumbentModelId": incumbent, "referenceModelId": reference,
+            "modelDisposition": "retained" if reference == incumbent else "replaced", "checkpoints": summary}
+
+
+def _lineage(store, protocols, experiments, prior):
+    """Bind each imported incumbent to the preceding decision before advancing the journal."""
+    models = forward.registered_models(store)
+    forward.validate_checkpoint_records(store, models)
+    _verify_checkpoints(store, experiments)
+    predecessor = None
+    for i, experiment in enumerate(experiments):
+        payload = experiment["payload"]
+        protocol = protocols[payload["protocolId"]]
+        if i:
+            previous = experiments[i-1]
+            predecessor = _comparison(store, previous)
+            before = protocols[previous["payload"]["protocolId"]]
+            require(all(c["completedPairs"] == 60 and "revision" in c for c in predecessor["checkpoints"])
+                    and protocol["manifest"]["rowCount"] >= before["manifest"]["rowCount"] + 60
+                    and research.timestamp(protocol["createdAt"]) > research.timestamp(before["createdAt"]),
+                    "daily-incomplete-predecessor")
+            prior = models[predecessor["referenceModelId"]]
+        require(payload["models"], "daily-no-complete-candidate-grid")
+        incumbent = payload["models"][0]
+        expected = research.incumbent_provenance(prior)
+        require(incumbent["candidateIndex"] is None and protocol["incumbentModelSha256"] == learning._digest(expected)
+                and research.incumbent_provenance(models[incumbent["id"]]) == expected, "daily-incorrect-incumbent")
+    return predecessor
 
 
 def _register(store, bars, manifest, strategy, incumbent):
@@ -261,6 +351,9 @@ def _cycle(report, bars, manifest, strategy, root, legacy_root, replay):
         experiments = sorted(store.records("experiment"), key=lambda r: protocols[r["payload"]["protocolId"]]["createdAt"])
         require(len(protocols) == len(experiments), "daily-interrupted-experiment-review-required")
         forward.validate_forward_journal(store)
+        predecessor = _lineage(store, protocols, experiments, prior)
+        if not replay and experiments and store.records("checkpoint"):
+            _comparison(store, experiments[-1], pending_repair=True)
         old = {r["id"]: r["payload"] for r in store.records("forecast")}
         require(all(f["asOfDate"] <= bars[-1].date for f in old.values()), "daily-input-regressed")
         deadlines = {day: _ny(nxt, "09:30") for day, nxt in zip(report["sessions"], report["sessions"][1:])}
@@ -283,17 +376,27 @@ def _cycle(report, bars, manifest, strategy, root, legacy_root, replay):
         require(experiments, "daily-no-frozen-experiment")
         scoring = {"matured": 0, "revised": 0}
     experiment = experiments[-1]
-    reference, checkpoints = _checkpoint(store, experiment, replay)
-    decision = "replaced" if reference != experiment["payload"]["models"][0]["id"] else "retained"
-    if not replay and checkpoints and all(c.get("completedPairs") == 60 for c in checkpoints):
-        with store.locked(read_only=True):
-            models = forward.registered_models(store)
-        last = max(models[r["id"]]["knownHistoryEnd"] for r in experiment["payload"]["models"])
+    candidates = experiment["payload"]["models"]
+    require(len(candidates) >= 2, "daily-no-complete-candidate-grid")
+    if not replay:
+        for challenger in candidates[1:]:
+            forward.evaluate_checkpoint(store, experiment["payload"]["protocolId"], candidates[0]["id"],
+                                        challenger["id"], source=SOURCE, retention=RETENTION)
+    with store.locked(read_only=True):
+        models = forward.registered_models(store)
+        forward.validate_checkpoint_records(store, models)
+        if not replay:
+            _verify_checkpoints(store, experiments)
+        comparison = _comparison(store, experiment)
+    if not replay and all(c["completedPairs"] == 60 and "revision" in c for c in comparison["checkpoints"]):
+        last = max(models[r["id"]]["knownHistoryEnd"] for r in candidates)
         if sum(b.date > last for b in bars) >= 60:
             _enabled(root)
-            experiment = _register(store, bars, manifest, strategy, models[reference])
+            experiment = _register(store, bars, manifest, strategy, models[comparison["referenceModelId"]])
             require(experiment["payload"]["models"], "daily-successor-incomplete")
-            reference = experiment["payload"]["models"][0]["id"]
+            predecessor = comparison
+            with store.locked(read_only=True):
+                comparison = _comparison(store, experiment)
     active = experiment["payload"]
     ids = [r["id"] for r in active["models"]]
     predictions = {"created": 0, "reused": 0}
@@ -340,7 +443,8 @@ def _cycle(report, bars, manifest, strategy, root, legacy_root, replay):
                                    for c in active["candidates"]],
         "selectedDevelopmentWindows": winner["windows"], "reservedStart": protocol["reservedStart"],
         "reservedEnd": reserve[-1].date, "evaluationContext": active["evaluationContext"],
-        "modelDisposition": decision, "referenceModelId": reference, "checkpoints": checkpoints,
+        "modelDisposition": comparison["modelDisposition"], "referenceModelId": comparison["referenceModelId"],
+        "checkpoints": comparison["checkpoints"], **({"predecessor": predecessor} if predecessor else {}),
         "predictions": predictions, "latestPredictions": latest, "scoring": scoring,
         "forward": status, "shadow": shadow,
     }

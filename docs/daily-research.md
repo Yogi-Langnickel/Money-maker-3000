@@ -35,6 +35,29 @@ keeps acquisition outside the simulation worker.
   prediction. The daily coordinator never substitutes newer prices or applies
   an unreviewed revised feature window.
 
+## Reading a model handoff
+
+The top-level `experimentId`, `models`, `referenceModelId`, `modelDisposition`
+and `checkpoints` all describe the active experiment. Each challenger starts
+at zero matched outcomes. Replay counts eligible pairs even before a durable
+checkpoint exists. A `checkpoint-publication-pending` result means enough
+pairs exist but the journal has no published comparison for that challenger.
+Only the writer can complete publication.
+
+From the second experiment onward, `predecessor` records the immediately
+preceding experiment ID, incumbent and selected reference IDs, disposition
+and completed comparisons. A supported replacement can therefore appear
+beside an active experiment that retains its imported reference. The import
+receives a new model ID bound to the successor protocol. The coordinator
+checks the original model's training provenance against that import.
+Before repairing a reference or relying on a checkpoint, the daily reader
+checks each revision's paired scores, fixed dates and availability events.
+For each complete comparison it verifies the recorded interval against
+the deterministic bootstrap using the exact 120 saved score identities.
+
+See the [handoff incident](incidents/2026-12-30-daily-handoff.md) for
+recovery checks. Preserve the original journal and earlier receipts.
+
 ## Simulated portfolios
 
 For each frozen model, the first eligible forecast after its known history and
