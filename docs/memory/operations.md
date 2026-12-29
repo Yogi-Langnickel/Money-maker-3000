@@ -1,5 +1,16 @@
 # Money Maker operations
 
+## 2026-12-30 · Partial pre-open intake
+
+Check each fund's `dailyProgress` in a blocked [pre-open dispatch](../research-morning.md#final-pre-open-retry).
+The [mixed-arrival incident](../incidents/2026-12-30-preopen-recovery.md)
+showed why the last complete cycle can lag the journals. With separate retry
+enrollment, a 09:00 New York recovery and a delayed first check share one
+collection claim from 09:00. Preserve the claim even after interruption and
+check actual receipts before treating a retry as a fresh observation. A
+missing retry appears at 09:15 New York. Clock checks span the entire tick,
+including all slots dispatched after a wake.
+
 ## 2026-12-25 · Holiday preflight
 
 At [09:15 Melbourne](../research-morning.md#weekend-and-holiday-preflight),

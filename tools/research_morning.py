@@ -22,10 +22,12 @@ from tools import kibot_daily as intake
 OPS = Path(".local/continuous-20261220/operations")
 CAPTURE = Path(".local/scheduled-spy-intraday-candidate")
 UTC = timezone.utc
+RETRY = "preopen-retry"
+SLOTS = ("preflight", "morning", "after-volume", "before-open", RETRY)
 
 
-def due(now):
-    """Most recent morning plus the latest useful acquisition slot after wake."""
+def due(now, retry_enrolled=None):
+    """Most recent morning plus active acquisition windows after wake."""
     local = now.astimezone(morning.MELBOURNE)
     ny = now.astimezone(intake.NY)
     cutoff = morning.due_cutoff(now)
@@ -42,6 +44,9 @@ def due(now):
             deadline = intake.clock(day, 9, 30) if hour == 8 else target + timedelta(hours=12)
             if target <= now < deadline:
                 slots.append((name, target.astimezone(UTC)))
+        retry = intake.clock(day, 9).astimezone(UTC)
+        if retry_enrolled is not None and retry_enrolled <= retry <= now < retry + timedelta(minutes=15):
+            slots.append((RETRY, retry))
     return sorted(slots, key=lambda pair: pair[1])
 
 
@@ -158,7 +163,7 @@ def collect(repo):
     return {"status": "complete" if result.returncode == 0 else "incomplete", "exitCode": result.returncode}
 
 
-def preflight_needed(now, read_status, *, target=None):
+def preflight_needed(now, read_status, *, target=None, retry_transport=False, check_corrections=False):
     """Check a validated archive lazily, only between volume closure and the next open."""
     days = intake.expected(now)
     morning.require(days and len(days) < len(intake.SESSIONS), "calendar-extension-required")
@@ -174,7 +179,7 @@ def preflight_needed(now, read_status, *, target=None):
                     and report["pendingVolumeDates"] == [] and type(datasets) is dict
                     and report["status"] in ("ready", "incomplete") and set(datasets) == set(intake.SYMBOLS),
                     "verify-intake-first")
-    missing_latest = False
+    needed = check_corrections
     for entry in datasets.values():
         missing = entry["missingDates"]
         # A valid prefix includes at least the first session and stops at its first gap.
@@ -183,13 +188,19 @@ def preflight_needed(now, read_status, *, target=None):
         prefix_end = days[days.index(missing[0]) - 1] if missing else latest
         morning.require(entry["latestDate"] == prefix_end and (not missing or report["status"] == "incomplete"),
                         "verify-intake-first")
-        missing_latest |= latest in missing
-    if missing_latest and target is not None:
+        needed |= latest in missing
+        if retry_transport and entry.get("lastAttemptError") == "transport-failure":
+            morning.require(report["status"] == "incomplete" and entry["lastAttemptAtUtc"] is not None,
+                            "verify-intake-first")
+            morning.require(now - morning.utc(entry["lastAttemptAtUtc"]) >= timedelta(seconds=5),
+                            "transport-cooldown")
+            needed = True
+    if needed and target is not None:
         # A crash can leave a durable acquisition without a dispatch receipt.
         for entry in datasets.values():
             attempt = entry["lastAttemptAtUtc"]
             morning.require(attempt is None or morning.utc(attempt) < target, "preflight-already-attempted")
-    return missing_latest
+    return needed
 
 
 def receipt_status(value):
@@ -213,7 +224,7 @@ def receipt_status(value):
     return "complete"
 
 
-def missed_slots(receipts, started, now):
+def missed_slots(receipts, started, now, retry_enrolled=None):
     """Report earlier unsatisfied windows since installation without backdating a run."""
     missing = []
     for i in range((now.date()-started.date()).days+3):
@@ -223,9 +234,13 @@ def missed_slots(receipts, started, now):
         if day.isoformat() in intake.SESSIONS:
             targets.extend([("before-open", intake.clock(day.isoformat(), 8, 15)),
                             ("after-volume", intake.clock(day.isoformat(), 20, 15))])
+            retry = intake.clock(day.isoformat(), 9)
+            if retry_enrolled is not None and retry >= retry_enrolled:
+                targets.append((RETRY, retry))
         for name, target in targets:
             target = target.astimezone(UTC)
-            if started <= target < now - timedelta(hours=24):
+            expired = now >= target + timedelta(minutes=15) if name == RETRY else now > target + timedelta(hours=24)
+            if started <= target and expired:
                 path = receipts / f"{target.strftime('%Y%m%dT%H%M%SZ')}-{name}.json"
                 if not morning.existing(path):
                     missing.append(path.name)
@@ -241,6 +256,48 @@ def _enrollment(path, now, *, repair=False):
     return enrolled
 
 
+def _retry_enrollment(ops, enrolled, now, *, repair=False):
+    path = ops / "retry-enrolled.txt"
+    if not morning.existing(path):
+        return None
+    retry = _enrollment(path, now, repair=repair)
+    morning.require(enrolled <= retry, "invalid-enrollment-or-clock")
+    return retry
+
+
+def _recheck(repo, name, now, target, clock):
+    """Coalesced pre-open slots share at most one collection from 09:00 New York."""
+    ops = repo / OPS
+    initial = name == "before-open"
+    deadline = target + timedelta(minutes=30 if initial else 15)
+    preopen = name != "preflight"
+    # Release the reader lock before the collector takes its exclusive lock.
+    needed = preflight_needed(now, lambda: intake.status(repo), target=target,
+                              retry_transport=preopen, check_corrections=initial)
+    checked = clock()
+    morning.require(checked < deadline, "preflight-window-closed")
+    if preopen:
+        # One exclusive dispatch lock covers both pre-open slots. Claim before
+        # launch so a crash before the first response cannot cause a second GET.
+        marker = _retry_marker(ops, target)
+        if morning.existing(marker):
+            claim = _enrollment(marker, checked, repair=True)
+            morning.require(target <= claim < target + timedelta(minutes=30), "invalid-retry-attempt")
+            morning.require(not needed, "preflight-already-attempted")
+        elif needed:
+            morning.require(not morning.existing(ops / "STOP"), "operator-stop")
+            private.write_once(marker, morning.stamp(checked).encode())
+    if not needed:
+        return {"status": "no-new-closed-vintage"}
+    morning.require(not morning.existing(ops / "STOP"), "operator-stop")
+    morning.require(clock() < deadline, "preflight-window-closed")
+    return collect(repo)
+
+
+def _retry_marker(ops, target):
+    return ops / f"{RETRY}-{target:%Y%m%dT%H%M%SZ}.attempt"
+
+
 def _receipt(path, now, *, repair=False):
     raw = private.private_read(path, 8 * 1024 * 1024, allow_producer_orphan=True)
     doc = learning._json(raw)
@@ -249,8 +306,7 @@ def _receipt(path, now, *, repair=False):
     target = morning.utc(doc["targetUtc"])
     started = morning.utc(doc["startedUtc"])
     slot = doc["slot"]
-    morning.require(doc["version"] == "research-morning.v1" and slot in
-                    ("preflight", "morning", "after-volume", "before-open")
+    morning.require(doc["version"] == "research-morning.v1" and slot in SLOTS
                     and path.name == f"{target.strftime('%Y%m%dT%H%M%SZ')}-{slot}.json"
                     and target <= started <= morning.utc(doc["finishedUtc"]) <= now
                     and doc["dispatch"] in ("launchd", "manual") and type(doc["preEnrollmentSlot"]) is bool
@@ -258,9 +314,17 @@ def _receipt(path, now, *, repair=False):
                     and type(doc["missedSlots"]) is list and type(doc["results"]) is dict
                     and doc["status"] == receipt_status(doc["results"]) and learning._canonical(doc) == raw,
                     "receipt-identity-mismatch")
+    if slot == RETRY:
+        day = target.astimezone(intake.NY).date().isoformat()
+        morning.require(day in intake.SESSIONS and target == intake.clock(day, 9)
+                        and not doc["preEnrollmentSlot"], "receipt-identity-mismatch")
     if repair:
         private.recover_publication_link(path, raw)
     return doc
+
+
+class _ClockRegression(morning.MorningError):
+    """A backward clock step invalidates the dispatch, even inside a collector check."""
 
 
 def tick(repo, runtime_sha, *, approved=None):
@@ -271,16 +335,27 @@ def tick(repo, runtime_sha, *, approved=None):
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         started = datetime.now(UTC)
+        latest = started
+
+        def clock():
+            nonlocal latest
+            observed = datetime.now(UTC)
+            if observed < latest:
+                raise _ClockRegression("dispatch-clock-regression")
+            latest = observed
+            return observed
+
         origin = ops / "enrolled.txt"
         if not morning.existing(origin):
             private.write_once(origin, morning.stamp(started).encode())
         enrolled = _enrollment(origin, started, repair=True)
+        retry = _retry_enrollment(ops, enrolled, started, repair=True)
         for path in receipts.glob("*.json"):
             if path.lstat().st_nlink > 1:
                 _receipt(path, started, repair=True)
-        missed = missed_slots(receipts, enrolled, started)
+        missed = missed_slots(receipts, enrolled, started, retry)
         summaries = []
-        for name, target in due(started):
+        for name, target in due(started, retry):
             path = receipts / f"{target.strftime('%Y%m%dT%H%M%SZ')}-{name}.json"
             if morning.existing(path):
                 doc = _receipt(path, started, repair=True)
@@ -288,31 +363,34 @@ def tick(repo, runtime_sha, *, approved=None):
                                 "receipt-identity-mismatch")
                 continue
             morning.require(not morning.existing(ops / "STOP"), "operator-stop")
-            now = datetime.now(UTC)
-            morning.require(target <= started <= now, "dispatch-clock-regression")
+            now = clock()
+            morning.require(target <= started, "dispatch-clock-regression")
             results = {}
-            if name == "preflight":
-                try:
-                    # Release the archive read lock before the collector takes its exclusive lock.
-                    if preflight_needed(now, lambda: intake.status(repo), target=target):
-                        morning.require(now <= datetime.now(UTC) < target + timedelta(minutes=15),
-                                        "preflight-window-closed")
-                        morning.require(not morning.existing(ops / "STOP"), "operator-stop")
-                        results["collection"] = collect(repo)
+            if name != "morning":
+                check = target if name in ("preflight", RETRY) else None
+                if name == "before-open":
+                    retry_target = target + timedelta(minutes=45)
+                    if retry is not None and retry <= retry_target <= now:
+                        check = retry_target
                     else:
-                        results["collection"] = {"status": "no-new-closed-vintage"}
+                        morning.require(not morning.existing(_retry_marker(ops, retry_target)),
+                                        "dispatch-clock-regression")
+                try:
+                    results["collection"] = _recheck(repo, name, now, check, clock) if check else collect(repo)
+                except _ClockRegression:
+                    raise
                 except Exception as exc:
                     results["collection"] = _failure(exc)
-            else:
-                if name != "morning":
-                    try:
-                        results["collection"] = collect(repo)
-                    except Exception as exc:
-                        results["collection"] = _failure(exc)
-                results.update(offline(repo, datetime.now(UTC), include_intraday=name == "morning", approved=approved))
+            # Re-enter offline publication even after a crash that already saved the
+            # new rows. The locked journal reuses existing decisions and predictions.
+            if name != "preflight":
+                ready = clock()
+                if morning.existing(ops / "STOP"):
+                    results["daily"] = {"status": "blocked", "reason": "operator-stop"}
+                else:
+                    results.update(offline(repo, ready, include_intraday=name == "morning", approved=approved))
             status = receipt_status(results)
-            finished = datetime.now(UTC)
-            morning.require(now <= finished, "dispatch-clock-regression")
+            finished = clock()
             doc = {"version": "research-morning.v1", "runtimeSha": runtime_sha, "slot": name,
                    "dispatch": "launchd" if os.getppid() == 1 and sys.platform == "darwin" else "manual",
                    "preEnrollmentSlot": target < enrolled, "lateBySeconds": max(0, int((now-target).total_seconds())),
@@ -326,14 +404,36 @@ def tick(repo, runtime_sha, *, approved=None):
         os.close(fd)
 
 
+def _daily_progress(results):
+    """Count only completed lanes from this receipt, including partial pairs."""
+    rows = results.get("daily", {}).get("results", [])
+    progress = {}
+    seen = set()
+    for row in rows:
+        symbol, strategy = row["symbol"], row["strategy"]
+        morning.require(symbol in intake.SYMBOLS and strategy in learning.STATES and row["status"] == "complete"
+                        and (symbol, strategy) not in seen, "invalid-daily-progress")
+        seen.add((symbol, strategy))
+        counts = progress.setdefault(symbol, dict(strategies=0, forecastsCreated=0,
+                                                  outcomesMatured=0, decisionsCreated=0))
+        counts["strategies"] += 1
+        for key, number in (("forecastsCreated", row["predictions"]["created"]),
+                            ("outcomesMatured", row["scoring"]["matured"]),
+                            ("decisionsCreated", row["shadow"]["newDecisions"])):
+            morning.require(type(number) is int and number >= 0, "invalid-daily-progress")
+            counts[key] += number
+    return progress
+
+
 def status(repo):
     """Operator summary. No collection, learning, provider or credential access."""
     ops = private.private_directory(repo / OPS)
-    enrolled = _enrollment(ops / "enrolled.txt", datetime.now(UTC))
     receipts = private.private_directory(ops / "receipts")
     now = datetime.now(UTC)
+    enrolled = _enrollment(ops / "enrolled.txt", now)
+    retry = _retry_enrollment(ops, enrolled, now)
     latest = {}
-    for kind in ("preflight", "morning", "after-volume", "before-open"):
+    for kind in SLOTS:
         paths = sorted(receipts.glob("*-" + kind + ".json"))
         if paths:
             doc = _receipt(paths[-1], now)
@@ -341,8 +441,12 @@ def status(repo):
                             "invalid-receipt-or-clock")
             latest[kind] = {"receipt": paths[-1].name, **{key: doc[key] for key in
                              ("status", "targetUtc", "finishedUtc", "runtimeSha", "dispatch", "lateBySeconds")}}
-    missing = missed_slots(receipts, enrolled, now)
-    due_now = [name for name, target in due(now) if target >= enrolled and
+            if kind == RETRY:
+                morning.require(retry is not None and retry <= morning.utc(doc["targetUtc"]), "invalid-retry-enrollment")
+            if kind in ("before-open", RETRY):
+                latest[kind]["dailyProgress"] = _daily_progress(doc["results"])
+    missing = missed_slots(receipts, enrolled, now, retry)
+    due_now = [name for name, target in due(now, retry) if target >= enrolled and
                not morning.existing(receipts / f"{target.strftime('%Y%m%dT%H%M%SZ')}-{name}.json")]
     return {"latest": latest, "missedSlots": missing, "dueWithoutReceipt": due_now,
             "operatorStop": morning.existing(ops / "STOP"), "dailyStop": morning.existing(ops / "daily/STOP")}
