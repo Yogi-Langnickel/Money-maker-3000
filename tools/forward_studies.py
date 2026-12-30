@@ -8,6 +8,7 @@ from math import isfinite
 import os
 from pathlib import Path
 import random
+import re
 from statistics import mean, pstdev
 
 from money_maker_3000.autonomous_research import private_directory
@@ -215,32 +216,85 @@ def bind(folder, bars, report, day, deadline, at):
                          "status": "bound" if ok else "missed"})
 
 
+def volume_time(value):
+    try:
+        instant = datetime.fromisoformat(value)
+    except (ValueError, TypeError):
+        raise k.Blocked("invalid-volume-time") from None
+    k.require(value.endswith("Z") and value == k.stamp(instant), "invalid-volume-time")
+    return instant
+
+
+def pending_volume(rec):
+    return rec["status"] == "bound" and any(
+        v["groups"]["H8"] == "pending-overnight-rebuild" for v in rec["values"].values())
+
+
+def volume_window(rec, head, opens, assessed):
+    bound = volume_time(rec["recordedAtUtc"])
+    first = {s: volume_time(rec["values"][s]["firstObservedAtUtc"]) for s in SYMBOLS}
+    k.require(max(first.values()) <= bound < opens and bound <= assessed, "invalid-volume-origin")
+    k.require(all(isinstance(h, str) and re.fullmatch("[0-9a-f]{64}", h) for h in (rec["archiveHead"], head)),
+              "invalid-volume-archive")
+    # The origin snapshot cannot contain a receipt obtained after binding.
+    return first, bound if rec["archiveHead"] == head else assessed
+
+
+def volume_observation(first, matching, start, cutoff):
+    """A matching vintage includes the first receipt itself."""
+    k.require(isinstance(matching, dict) and matching.keys() == first.keys(), "invalid-volume-symbols")
+    repeats = 0
+    for s in SYMBOLS:
+        if matching[s] is None:
+            return None
+        latest = volume_time(matching[s])
+        if not max(start, first[s]) <= latest <= cutoff:
+            return None
+        repeats += latest > first[s]
+    return ("first-observation-no-provider-rebuild-marker", "mixed-observations-no-provider-rebuild-marker",
+            "reconfirmed-no-provider-rebuild-marker")[repeats]
+
+
+def sealed_volume_status(rec, prior, nxt, at):
+    """Read the sealed observation without consulting a newer archive."""
+    k.require(pending_volume(rec) and rec["plan"] == PLAN and prior["day"] == rec["day"]
+              and prior["origin"] == k.digest(k.encode(rec)), "volume-origin-drift")
+    start, opens = k.clock(nxt, 8), k.clock(nxt, 9, 30)
+    assessed = volume_time(prior["recordedAtUtc"])
+    k.require(assessed <= at, "invalid-volume-assessment")
+    first, cutoff = volume_window(rec, prior["archiveHead"], opens, assessed)
+    if "matchingVintageUtc" not in prior:
+        if prior["status"] == "missed-preopen-recheck" and assessed >= opens:
+            return prior["status"]
+        # Old records omitted both clocks. A later intake cannot supply them.
+        k.require(prior["status"] == "reconfirmed-no-provider-rebuild-marker" and start <= cutoff and assessed < opens,
+                  "invalid-volume-assessment")
+        return "legacy-preopen-observation-no-provider-rebuild-marker"
+    reason = volume_observation(first, prior["matchingVintageUtc"], start, cutoff)
+    k.require(assessed < opens and reason and reason == prior["status"], "invalid-volume-assessment")
+    return reason
+
+
 def check_volume(folder, rec, report, nxt, at):
-    """Preserve the matched pre-open recheck, even when finality is unproved."""
-    if rec["status"] != "bound" or not any(
-            v["groups"]["H8"] == "pending-overnight-rebuild" for v in rec["values"].values()):
+    """Seal one pre-open assessment. No observation proves volume finality."""
+    if not pending_volume(rec):
         return None
     day = rec["day"]
     path = folder / f"volume-{day}.json"
     prior = existing(path)
-    if prior:
-        k.require(prior["day"] == day and prior["origin"] == k.digest(k.encode(rec)), "volume-origin-drift")
-        return prior["status"]
+    if prior is not None:
+        return sealed_volume_status(rec, prior, nxt, at)
     opens = k.clock(nxt, 9, 30)
-    reason = "missed-preopen-recheck"
+    first, cutoff = volume_window(rec, report["archiveHead"], opens, at)
+    record = {"day": day, "origin": k.digest(k.encode(rec)), "recordedAtUtc": k.stamp(at),
+              "archiveHead": report["archiveHead"], "status": "missed-preopen-recheck"}
     if at < opens:
-        for s in SYMBOLS:
-            entry = report["datasets"][s]
-            latest = entry["latestMatchingVintageUtc"].get(day)
-            if (report["status"] != "ready" or not latest or
-                    datetime.fromisoformat(latest) < k.clock(nxt, 8)):
-                return "waiting-for-preopen-recheck"
-        # Reconfirmation is a stability observation. The API provides no
-        # version-specific update marker for the guest daily volume.
-        reason = "reconfirmed-no-provider-rebuild-marker"
-    freeze(path, {"day": day, "origin": k.digest(k.encode(rec)), "recordedAtUtc": k.stamp(at),
-                  "archiveHead": report["archiveHead"], "status": reason})
-    return reason
+        matching = {s: report["datasets"][s]["latestMatchingVintageUtc"].get(day) for s in SYMBOLS}
+        reason = volume_observation(first, matching, k.clock(nxt, 8), cutoff)
+        if report["status"] != "ready" or not reason:
+            return "waiting-for-preopen-recheck"
+        record.update(status=reason, matchingVintageUtc=matching)
+    return freeze(path, record)["status"]
 
 
 def unverified_closes(bars, first, disputed=None):

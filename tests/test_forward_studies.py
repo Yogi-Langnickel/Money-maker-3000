@@ -20,7 +20,7 @@ class Studies(unittest.TestCase):
         self.bars = {s: {d: Bar(s, d, 100, 110, 90, 100, 200, "kibot") for d in history+self.days[:16]}
                      for s in k.SYMBOLS}
         self.at = k.clock("2026-12-20", 10)
-        self.report = {"sessions": self.days, "latestExpectedDate": self.days[14], "archiveHead": "snapshot",
+        self.report = {"sessions": self.days, "latestExpectedDate": self.days[14], "archiveHead": k.digest(b"snapshot"),
                        "status": "ready", "datasets": {s: {
                            "lastAttemptError": None,
                            "firstObservedAtUtc": {d: k.stamp(k.clock(d, 20)) for d in self.days},
@@ -351,10 +351,113 @@ class Studies(unittest.TestCase):
         self.assertEqual(rec["values"]["SPY"]["groups"]["H8"], "pending-overnight-rebuild")
         self.assertEqual(f.check_volume(self.folder, rec, self.report, nxt, at), "waiting-for-preopen-recheck")
         before = k.clock(nxt, 8, 15)
+        self.report["archiveHead"] = k.digest(b"refreshed")
         for s in k.SYMBOLS:
             self.report["datasets"][s]["latestMatchingVintageUtc"][self.first] = k.stamp(before)
         self.assertEqual(f.check_volume(self.folder, rec, self.report, nxt, before),
                          "reconfirmed-no-provider-rebuild-marker")
+
+    def preopen_origin(self):
+        day, nxt = self.first, self.days[16]
+        at = k.clock(nxt, 8, 15)
+        for i, s in enumerate(k.SYMBOLS):
+            self.bars[s][day] = Bar(s, day, 100, 101, 96, 97, 210, "kibot")
+            observed = k.stamp(at + timedelta(seconds=i))
+            self.report["datasets"][s]["firstObservedAtUtc"][day] = observed
+            self.report["datasets"][s]["latestMatchingVintageUtc"][day] = observed
+        bound = at + timedelta(seconds=2)
+        with patch.object(k, "now", return_value=bound):
+            rec = f.bind(self.folder, self.bars, self.report, day, k.clock(nxt, 9, 30), bound)
+        return rec, nxt, bound + timedelta(seconds=1)
+
+    def test_preopen_assessment_counts_distinct_receipts_and_never_upgrades(self):
+        rec, nxt, at = self.preopen_origin()
+        for repeated, expected in [((), "first-observation"), (("SPY",), "mixed-observations"),
+                                   (("QQQ",), "mixed-observations"), (k.SYMBOLS, "reconfirmed")]:
+            with self.subTest(repeated=repeated), tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp).resolve()
+                self.report["archiveHead"] = k.digest(b"refreshed") if repeated else rec["archiveHead"]
+                matches = {s: k.stamp(at) if s in repeated else rec["values"][s]["firstObservedAtUtc"]
+                           for s in k.SYMBOLS}
+                for s in k.SYMBOLS:
+                    self.report["datasets"][s]["latestMatchingVintageUtc"][self.first] = matches[s]
+                reason = expected + "-no-provider-rebuild-marker"
+                self.assertEqual(f.check_volume(folder, rec, self.report, nxt, at), reason)
+                path = folder / f"volume-{self.first}.json"
+                self.assertEqual(f.existing(path)["matchingVintageUtc"], matches)
+                saved = path.read_bytes()
+                later = k.clock(nxt, 9)
+                self.report["archiveHead"] = k.digest(b"later")
+                for s in k.SYMBOLS:
+                    self.report["datasets"][s]["latestMatchingVintageUtc"][self.first] = k.stamp(later)
+                self.assertEqual(f.check_volume(folder, rec, self.report, nxt, later), reason)
+                self.assertEqual(path.read_bytes(), saved)
+                self.assertEqual(f.comparison_plan([rec] * 60, {})["H8"]["status"], "withheld")
+
+    def test_origin_snapshot_allows_prior_repeats_but_blocks_post_binding_receipts(self):
+        rec, nxt, at = self.preopen_origin()
+        path = self.folder / f"volume-{self.first}.json"
+        bound = f.volume_time(rec["recordedAtUtc"])
+        early = k.stamp(bound - timedelta(microseconds=1))
+        for s in k.SYMBOLS:
+            self.report["datasets"][s]["latestMatchingVintageUtc"][self.first] = early
+        late = k.stamp(bound + timedelta(microseconds=1))
+        self.report["datasets"]["QQQ"]["latestMatchingVintageUtc"][self.first] = late
+        self.assertEqual(f.check_volume(self.folder, rec, self.report, nxt, at), "waiting-for-preopen-recheck")
+        self.assertFalse(path.exists())
+        self.report["datasets"]["QQQ"]["latestMatchingVintageUtc"][self.first] = k.stamp(bound)
+        expected = "reconfirmed-no-provider-rebuild-marker"
+        self.assertEqual(f.check_volume(self.folder, rec, self.report, nxt, at), expected)
+        prior = f.existing(path)
+        self.assertEqual(f.sealed_volume_status(rec, prior, nxt, at), expected)
+        prior["matchingVintageUtc"]["QQQ"] = late
+        with self.assertRaisesRegex(k.Blocked, "invalid-volume-assessment"):
+            f.sealed_volume_status(rec, prior, nxt, at)
+        with self.assertRaisesRegex(k.Blocked, "invalid-volume-archive"):
+            f.sealed_volume_status(rec, {**prior, "archiveHead": ""}, nxt, at)
+        refreshed = {**prior, "archiveHead": k.digest(b"refresh")}
+        self.assertEqual(f.sealed_volume_status(rec, refreshed, nxt, at), expected)
+
+    def test_volume_missing_stale_reversed_or_future_cannot_repair_a_miss(self):
+        rec, nxt, at = self.preopen_origin()
+        self.report["archiveHead"] = k.digest(b"refreshed")
+        path = self.folder / f"volume-{self.first}.json"
+        opens = k.clock(nxt, 9, 30)
+        for latest in (None, k.clock(nxt, 7, 59), k.clock(nxt, 8, 14), at + timedelta(microseconds=1), opens):
+            with self.subTest(latest=latest):
+                self.report["datasets"]["QQQ"]["latestMatchingVintageUtc"] = (
+                    {} if latest is None else {self.first: k.stamp(latest)})
+                self.assertEqual(f.check_volume(self.folder, rec, self.report, nxt, at),
+                                 "waiting-for-preopen-recheck")
+                self.assertFalse(path.exists())
+        self.assertEqual(f.check_volume(self.folder, rec, self.report, nxt, opens), "missed-preopen-recheck")
+        saved = path.read_bytes()
+        self.report["datasets"]["QQQ"]["latestMatchingVintageUtc"][self.first] = k.stamp(at)
+        self.assertEqual(f.check_volume(self.folder, rec, self.report, nxt, opens), "missed-preopen-recheck")
+        self.assertEqual(path.read_bytes(), saved)
+
+    def test_legacy_volume_remains_unverified_after_refresh_and_invalid_seals_block(self):
+        rec, nxt, at = self.preopen_origin()
+        later = k.clock(nxt, 10)
+        path = self.folder / f"volume-{self.first}.json"
+        old = {"day": self.first, "origin": k.digest(k.encode(rec)), "recordedAtUtc": k.stamp(at),
+               "archiveHead": self.report["archiveHead"], "status": "reconfirmed-no-provider-rebuild-marker"}
+        f.freeze(path, old)
+        saved = path.read_bytes()
+        self.report["archiveHead"] = k.digest(b"refreshed")
+        for s in k.SYMBOLS:
+            self.report["datasets"][s]["latestMatchingVintageUtc"][self.first] = k.stamp(k.clock(nxt, 9))
+        self.assertEqual(f.check_volume(self.folder, rec, self.report, nxt, later),
+                         "legacy-preopen-observation-no-provider-rebuild-marker")
+        self.assertEqual(path.read_bytes(), saved)
+        for changes in ({"status": "missed-preopen-recheck"}, {"recordedAtUtc": k.stamp(k.clock(nxt, 9, 30))},
+                        {"recordedAtUtc": k.stamp(k.clock(nxt, 8, 15))}, {"origin": "different"},
+                        {"matchingVintageUtc": {"SPY": k.stamp(at)}},
+                        *({"matchingVintageUtc": {"SPY": rec["recordedAtUtc"], "QQQ": value}} for value in
+                          (rec["values"]["QQQ"]["firstObservedAtUtc"], k.stamp(later), "invalid", None))):
+            with (self.subTest(changes=changes), patch.object(f, "existing", return_value={**old, **changes}),
+                  self.assertRaisesRegex(k.Blocked, "volume")):
+                f.check_volume(self.folder, rec, self.report, nxt, later)
 
     def test_units_and_chronological_block_contrasts(self):
         dates = self.days[:6]

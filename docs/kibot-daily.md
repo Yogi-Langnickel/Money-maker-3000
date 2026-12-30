@@ -89,10 +89,11 @@ the study window cannot repair a missed evaluation deadline.
   to evaluate unrelated hypotheses under their own rules.
 - [Kibot daily volume](https://www.kibot.com/quality/extended-hours-coverage.html)
   includes extended and overnight activity. The 20:00 New York cutoff marks
-  the end of the volume window. The next 08:15 New York check can confirm
-  a matching vintage, but the guest endpoint supplies no overnight rebuild
-  marker. H8 cannot score affected down-session observations until that
-  specific completion requirement can be verified prospectively.
+  the end of the volume window. The next 08:15 New York check may be the
+  [first observation](#reading-the-h8-volume-check) for either fund.
+  The guest endpoint supplies no overnight rebuild marker. H8 cannot score
+  affected down-session observations until that specific completion
+  requirement can be verified prospectively.
 - The comparison requires at least ten observations in each SPY primary group
   and all scheduled inputs. QQQ is a robustness check. Differences are in
   percentage points. Central descriptive ranges use 2,000 deterministic
@@ -113,3 +114,25 @@ and `invalidPriorCount` counts present bars whose regular-session close remains
 unverified. `excludedCount` stays zero because no date is dropped. A
 `conflictingScorecard` flag requires review of the preserved study file
 before relying on any result.
+
+### Reading the H8 volume check
+
+For each affected origin, `H8Unverified` reports whether the collector
+observed the frozen vintage again for each fund. Both funds need a matching
+receipt from 08:00 New York through the assessment, before the next 09:30
+open. A complete assessment records the matching receipt times by fund in
+`matchingVintageUtc`. Compare each with the same fund's `firstObservedAtUtc`
+in the bound origin. An unchanged archive can already include repeats
+at binding. A receipt after binding requires a new archive head.
+
+| Status | Evidence at assessment |
+| --- | --- |
+| `first-observation-no-provider-rebuild-marker` | Both clocks equal each fund's first receipt. |
+| `mixed-observations-no-provider-rebuild-marker` | One fund has a later match. |
+| `reconfirmed-no-provider-rebuild-marker` | Both funds have later matches. |
+| `legacy-preopen-observation-no-provider-rebuild-marker` | The [old record](incidents/2026-12-31-volume.md) lacks matching receipt times. |
+| `waiting-for-preopen-recheck` | The check is incomplete and the window remains open. |
+| `missed-preopen-recheck` | The open passed without a complete assessment. |
+
+Later receipts never change a sealed assessment. Even two repeat matches
+leave the overnight rebuild unverified.
