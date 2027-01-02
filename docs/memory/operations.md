@@ -1,5 +1,13 @@
 # Money Maker operations
 
+## 2027-01-02 · Simulated portfolio accounting
+
+Check [the accounting version](../daily-research.md#simulated-portfolios) before
+comparing daily results. Preserve old receipts and replay their original runtime.
+The [drift and stop regression](../incidents/2027-01-02-drift-correction.md)
+tests both the direction of a delayed correction and the time of a risk exit.
+An autonomous model retains the accounting frozen by its owning protocol.
+
 ## 2026-12-30 · Daily model handoff
 
 Read [active comparisons and the predecessor decision](../daily-research.md#reading-a-model-handoff)

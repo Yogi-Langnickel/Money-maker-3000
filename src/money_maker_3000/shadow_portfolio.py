@@ -207,10 +207,13 @@ def _score_payload(store, packet, model_id, *, observed_at=None):
     forecasts = [{'index': origin-start, 'availableAt': decision['createdAt'], 'probabilityUp': decision['payload']['probabilityUp']}
                  for decision, origin, _ in selected]
     policy = protocol['policy']; window = rows[start:end+1]
-    simulation = simulate(window, forecasts, policy); passive = simulate(window, [], policy, passive=True)
-    cash = simulate(window, [], policy)
-    doubled = simulate(window, forecasts, {**policy, 'costBps': policy['costBps']*2})
-    doubled_passive = simulate(window, [], {**policy, 'costBps': policy['costBps']*2}, passive=True)
+    version = A.accounting_version(protocol)
+    simulation = simulate(window, forecasts, policy, version=version)
+    passive = simulate(window, [], policy, passive=True, version=version)
+    cash = simulate(window, [], policy, version=version)
+    stress = {**policy, 'costBps': policy['costBps']*2}
+    doubled = simulate(window, forecasts, stress, version=version)
+    doubled_passive = simulate(window, [], stress, passive=True, version=version)
     differences = []
     for index in range(protocol['blockLength'], len(window), protocol['blockLength']):
         left = index-protocol['blockLength']
@@ -334,6 +337,6 @@ def _matched_reference(store, packet, model_id, dates):
         if relative == -1 and S.utc_timestamp(decision['createdAt']) >= S.utc_timestamp(rows[first]['start']):
             return None
         forecasts.append({'index':relative,'availableAt':decision['createdAt'],'probabilityUp':decision['payload']['probabilityUp']})
-    model = next(record['payload'] for record in store.records('model') if record['id']==model_id)
-    policy = next(record['payload']['policy'] for record in store.records('protocol') if record['id']==model['protocolId'])
-    return simulate([rows[index[date]] for date in dates],forecasts,policy)
+    protocol = next(record['payload'] for record in store.records('protocol') if record['id']==model_record['protocolId'])
+    return simulate([rows[index[date]] for date in dates], forecasts, protocol['policy'],
+                    version=A.accounting_version(protocol))

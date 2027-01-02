@@ -188,7 +188,8 @@ def _shadow(store, forecasts, models, bars, report, entry, replay, active_ids):
             segments.append({"modelId": model, "first": days[start], "last": days[i-1],
                              "base": _book(rows, signals, 10), "stress": _book(rows, signals, 20)})
             start = None
-    return {"newDecisions": created, "decisions": len(saved)+created, "policy": dict(economic.POLICY),
+    return {"accountingVersion": economic.VERSION,
+            "newDecisions": created, "decisions": len(saved)+created, "policy": dict(economic.POLICY),
             "segments": segments, "breaks": [d for d in days[:end+1] if d in early or
                                              research.timestamp(observed[d]) >= _ny(days[index[d]+1], "09:30")],
             "simulated": True, "observedSpreads": "unavailable", "qualifiedEconomicDecisions": 0,

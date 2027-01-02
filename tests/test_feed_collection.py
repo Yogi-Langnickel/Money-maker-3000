@@ -15,9 +15,11 @@ from money_maker_3000.feed_collection import (
 )
 
 NOW = '2026-09-14T06:00:00Z'
+# Publication also checks the current clock. Exercise expiry with explicit
+# instants below so these unrelated synthetic cases remain reproducible.
 POLICY = {'source':'etoro', 'status':'approved', 'retentionAllowed':True,
           'researchAllowed':True, 'evidence':'synthetic-test-rights-only',
-          'expiresAt':'2026-12-31T00:00:00Z', 'writtenModelUseException':True}
+          'expiresAt':'9999-12-31T23:59:59Z', 'writtenModelUseException':True}
 MAPPING = {'symbol':'SPY','providerSymbol':'SPY','instrumentId':1,
            'displayName':'SPDR S&P 500','instrumentType':'ETF','exchange':'NYSE',
            'currency':'USD','currencyVerification':'expected-listing-currency-not-returned-by-api',
@@ -145,7 +147,12 @@ class FeedCollectionTests(unittest.TestCase):
         with self.assertRaises(CollectionError):parse_candles(p,1,NOW)
 
     def test_retention_fails_closed_and_expiry(self):
-        for policy in [default_retention(),{**POLICY,'expiresAt':NOW},
+        expiring = dict(POLICY, expiresAt=NOW)
+        check_retention(expiring, '2026-09-14T05:59:59Z')
+        for instant in (NOW, '2026-09-14T06:00:01Z'):
+            with self.assertRaisesRegex(CollectionError, 'retention-expired'):
+                check_retention(expiring, instant)
+        for policy in [default_retention(),
                        {**POLICY,'writtenModelUseException':False},
                        {**POLICY,'providerDeletionRequested':True},
                        {**POLICY,'researchAllowed':False}]:
@@ -311,7 +318,7 @@ class FeedCollectionTests(unittest.TestCase):
             observation.update({'date':'9999-12-31','timestamp':'9999-12-31T23:00:00Z'})
             with self.assertRaisesRegex(CollectionError,'unfinished-observation'):
                 persist_version(Path(tmp),symbol='SPY',observations=[observation],interpretation=MEANING,
-                                retention={**POLICY,'expiresAt':'9999-12-31T23:59:59Z'},
+                                retention=POLICY,
                                 retrieved_at='9999-12-31T23:59:58Z')
 
     def test_source_mismatch_rejected_before_write(self):

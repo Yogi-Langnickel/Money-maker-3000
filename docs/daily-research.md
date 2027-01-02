@@ -77,6 +77,14 @@ short session below the 240-minute minimum or a late mark breaks the series.
 Restart with independent capital at a subsequent eligible decision. Never join
 the results across gaps. The source omits cash distributions and split corrections.
 
+Read `shadow.accountingVersion` alongside each simulation. Current daily reports
+use `economic-portfolio.v2` for all segments, including recalculations from
+earlier decisions. Older daily receipts without that field retain v1 results.
+The [accounting correction](incidents/2027-01-02-drift-correction.md) can change
+simulated fills and costs. The simulation version affects every book digest
+even when its amounts agree. Use the original runtime for exact historical
+reproduction and keep the original receipts and decisions unchanged.
+
 These diagnostics cannot pass the autonomous economic checkpoint. Its approved
 source list and historical availability contract remain in force. The required
 105 prospective portfolio observations, round trips, dependence tests and

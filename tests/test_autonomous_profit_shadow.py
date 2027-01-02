@@ -95,6 +95,31 @@ class PortfolioTests(unittest.TestCase):
         self.assertAlmostEqual(result['finalCash']+result['simulatedCosts'],10000)
         cash=E.simulate(rows,[],policy);self.assertEqual(cash['finalCash'],10000)
 
+    def test_at_target_decimal_noise_cannot_schedule_or_execute_drift(self):
+        for close, opening in ((500, 500), (500, 550), (550, 500)):
+            with self.subTest(first_close=close, next_open=opening):
+                rows = self.flat(2)
+                rows[0].update(open=500, low=500, high=close, close=close)
+                rows[1].update(open=opening, low=opening, high=opening, close=opening)
+                buy = [{'index': -1, 'availableAt': rows[0]['start'], 'probabilityUp': 1.}]
+                self.assertEqual([t['type'] for t in E.simulate(rows, buy)['ledger']], ['buy', 'terminal-sell'])
+                legacy = E.simulate(rows, buy, version=E.LEGACY_VERSION)
+                self.assertEqual(legacy['ledger'][1]['type'], 'sell')
+                if close == 500 and opening == 550:
+                    self.assertAlmostEqual(legacy['ledger'][1]['notional'], 160.00010240006554)
+
+    def test_tiny_position_real_drift_and_full_cash_exit_survive_rounding_guard(self):
+        rows = self.flat(3)
+        increase = math.nextafter(100., math.inf)
+        rows[0]['close'] = rows[1]['open'] = increase
+        signals = [{'index': -1, 'availableAt': rows[0]['start'], 'probabilityUp': 1.},
+                   {'index': 1, 'availableAt': rows[1]['availableAt'], 'probabilityUp': 0.}]
+        result = E.simulate(rows, signals, dict(E.POLICY, maxExposure=1e-45))
+        self.assertEqual([t['type'] for t in result['ledger']], ['buy', 'sell', 'sell'])
+        self.assertGreater(result['ledger'][1]['notional'], 0)
+        self.assertFalse(result['ledger'][1]['roundTripClosed'])
+        self.assertTrue(result['ledger'][2]['roundTripClosed'])
+
     def test_reserve_exposure_and_cash_exit_priority(self):
         rows=self.flat();rows[1].update(open=120.,high=131.,low=119.,close=130.)
         decisions=[{'index':-1,'availableAt':rows[0]['start'],'probabilityUp':1.},
@@ -110,6 +135,88 @@ class PortfolioTests(unittest.TestCase):
         result=E.simulate(rows,[{'index':-1,'availableAt':rows[0]['start'],'probabilityUp':1.}])
         self.assertTrue(result['riskStopped'])
         self.assertEqual(next(item for item in result['ledger'] if item['type']=='sell')['fill'],70.)
+
+    def test_delayed_stop_retains_earliest_exit_through_losses_or_new_signal(self):
+        rows = self.flat(5)
+        for row in rows[1:]:
+            row.update(open=75., high=80., low=70., close=72.)
+        for i in range(1, 4):
+            rows[i]['availableAt'] = rows[i+1]['availableAt']
+        signals = [dict(index=-1, availableAt=rows[0]['start'], probabilityUp=1.)]
+        legacy = E.simulate(rows, signals, version=E.LEGACY_VERSION)
+        self.assertEqual(legacy['ledger'][-1]['type'], 'terminal-sell')
+        for rebound in (False, True):
+            if rebound:
+                rows[2].update(high=105., close=100.)
+                signals.append(dict(index=2, availableAt=rows[2]['availableAt'], probabilityUp=1.))
+            result = E.simulate(rows, signals)
+            self.assertTrue(result['riskStopped'])
+            self.assertEqual([(x['type'], x['bar']) for x in result['ledger']], [('buy', 0), ('sell', 3)])
+            self.assertEqual(result['ledger'][-1]['simulatedQuantity'], 0.)
+
+    def test_drift_expires_after_gap_but_explicit_allocation_can_buy(self):
+        rows = self.flat(3)
+        rows[0].update(high=110., close=110.)
+        rows[1].update(open=95., low=90., close=95.)
+        rows[2].update(open=102., high=103.)
+        signals = [dict(index=-1, availableAt=rows[0]['start'], probabilityUp=1.)]
+        legacy = E.simulate(rows, signals, version=E.LEGACY_VERSION)
+        self.assertEqual(legacy['ledger'][1]['type'], 'buy')
+        self.assertAlmostEqual(legacy['ledger'][1]['notional'], 79.872153, places=6)
+        for cost in (10, 20):
+            policy = dict(E.POLICY, costBps=cost)
+            corrected = E.simulate(rows, signals, policy)
+            self.assertEqual(corrected['version'], 'economic-portfolio.v2')
+            self.assertEqual([x['type'] for x in corrected['ledger']], ['buy', 'terminal-sell'])
+            self.assertEqual(corrected['ledger'], E.simulate(rows, [], policy, passive=True)['ledger'])
+            explicit = signals + [dict(index=0, availableAt=rows[0]['availableAt'], probabilityUp=.55)]
+            book = E.simulate(rows, explicit, policy)
+            self.assertEqual((book['ledger'][1]['type'], book['ledger'][1]['bar']), ('buy', 1))
+        with self.assertRaisesRegex(E.EconomicError, 'accounting-version'):
+            E.simulate(rows, signals, version='unknown')
+
+    def test_delayed_drift_checks_first_available_open_and_yields_to_stop(self):
+        rows = self.flat(3)
+        rows[0].update(high=110., close=110., availableAt=rows[1]['end'])
+        rows[1].update(open=115., high=115.)
+        rows[2].update(open=95., low=95.)
+        signals = [dict(index=-1, availableAt=rows[0]['start'], probabilityUp=1.)]
+        self.assertEqual(len(E.simulate(rows, signals)['ledger']), 2)
+        rows[2].update(open=105., high=105.)
+        trim = E.simulate(rows, signals)['ledger'][1]
+        self.assertEqual((trim['type'], trim['bar'], trim['roundTripClosed']), ('sell', 2, False))
+        rows[1].update(low=70., close=75.)
+        rows[2].update(open=95.)
+        stopped = E.simulate(rows, signals)
+        self.assertTrue(stopped['riskStopped'])
+        self.assertEqual(stopped['ledger'][1]['simulatedQuantity'], 0.)
+        self.assertEqual(stopped['ledger'][1]['type'], 'sell')
+
+    def test_unavailable_loss_cannot_cancel_a_known_trim(self):
+        rows = self.flat(5)
+        rows[0].update(high=110., close=110., availableAt=rows[1]['availableAt'])
+        rows[1].update(low=70., availableAt=rows[2]['availableAt'])
+        rows[2].update(open=120., high=121.)
+        signals = [dict(index=-1, availableAt=rows[0]['start'], probabilityUp=1.)]
+        control = E.simulate(rows, signals)
+        rows[1]['close'] = 75.
+        result = E.simulate(rows, signals)
+        self.assertEqual(result['ledger'][:2], control['ledger'][:2])
+        trim, exit_fill = result['ledger'][1:]
+        self.assertEqual((trim['bar'], trim['type'], trim['roundTripClosed']), (2, 'sell', False))
+        self.assertEqual((exit_fill['bar'], exit_fill['roundTripClosed']), (3, True))
+
+    def test_delayed_peak_cannot_trigger_sale_before_receipt(self):
+        rows = self.flat(5)
+        rows[0].update(high=150., close=150., availableAt=rows[2]['availableAt'])
+        signals = [dict(index=-1, availableAt=rows[0]['start'], probabilityUp=1.)]
+        result = E.simulate(rows, signals)
+        self.assertEqual([(x['type'], x['bar']) for x in result['ledger']], [('buy', 0), ('sell', 3)])
+        self.assertTrue(result['riskStopped'])
+        # An earlier available, smaller peak can independently prove the breach.
+        rows[1].update(high=130., close=130.)
+        rows[0]['availableAt'] = rows[3]['availableAt']
+        self.assertEqual(E.simulate(rows, signals)['ledger'][-1]['bar'], 3)
 
     def test_invalid_prices_ohlc_policy_and_future_fill(self):
         rows=self.flat()
@@ -217,6 +324,143 @@ class AutonomousTests(unittest.TestCase):
         with patch.object(A,'now',return_value=clock_after(data)):
             protocol=A.freeze(self.store,data,allow_synthetic=True);result=A.run_research(self.store,protocol['id'])
         return data,protocol,result
+
+    def assert_history_reuse_rejected(self, protocol, comparisons):
+        with self.store.locked():
+            self.assertEqual(self.store.append('protocol', protocol['payload']), protocol)
+            records = self.store.records()
+            repeat = dict(protocol['payload'], accountingVersion=E.VERSION, comparisonCount=comparisons)
+            for payload, reason in ((repeat, 'inspected-history-reuse'),
+                                    (dict(repeat, knownHistoryEnd='2099-12-31'), 'history-end-mismatch')):
+                with self.assertRaisesRegex(E.EconomicError, reason):
+                    self.store.append('protocol', payload)
+                event = dict(kind='protocol', sequence=len(records), createdAt=records[-1]['createdAt'],
+                             previous=records[-1]['id'], payload=payload)
+                event['id'] = S.digest(event)
+                with self.assertRaisesRegex(E.EconomicError, reason):
+                    V._replay(records+[event])
+            self.assertEqual(self.store.records(), records)
+
+    def test_unmarked_protocol_replays_before_and_after_new_accounting(self):
+        # Seed the original two-event prefix. The new writer cannot issue v1 protocols.
+        data = packet()
+        append = self.store.append
+        def legacy_append(kind, payload):
+            if kind != 'protocol':
+                return append(kind, payload)
+            del payload['accountingVersion']
+            record = dict(sequence=1, previous=self.store.records()[0]['id'], kind=kind,
+                          createdAt=A.now(), payload=payload)
+            record['id'] = S.digest(record)
+            A.write_once(self.store.root/'event-00000001.json', S.canonical(record))
+            return record
+        with patch.object(A, 'now', return_value=clock_after(data)):
+            with patch.object(self.store, 'append', side_effect=legacy_append):
+                old = A.freeze(self.store, data, allow_synthetic=True)
+            with self.assertRaisesRegex(E.EconomicError, 'interrupted'):
+                A.run_research(self.store, old['id'], interrupt_after=1)
+            self.assertEqual(A.freeze(self.store, data, allow_synthetic=True), old)
+            original = A.run_research(self.store, old['id'])['payload']
+            self.assertEqual(original['holdout']['candidate']['version'], E.LEGACY_VERSION)
+            self.assert_history_reuse_rejected(old, 54)
+            relabelled = packet()
+            relabelled['observations'][-1]['date'] = '2024-02-25'
+            with self.assertRaisesRegex(E.EconomicError, 'inspected-history-reuse'):
+                A.freeze(self.store, relabelled, allow_synthetic=True)
+        next_data = packet(421)
+        with patch.object(A, 'now', return_value=clock_after(next_data)):
+            H.record_decisions(self.store, next_data, old['id'])
+            new = A.freeze(self.store, next_data, allow_synthetic=True)
+            self.assertEqual(new['payload']['accountingVersion'], E.VERSION)
+            fresh = A.run_research(self.store, new['id'])['payload']
+            self.assertEqual(fresh['doubleCostSensitivity']['passive']['version'], E.VERSION)
+            self.assert_history_reuse_rejected(new, 108)
+        later = packet(426)
+        with patch.object(A, 'now', return_value=clock_after(later)):
+            H.score_later(self.store, later)
+        score = self.store.records('score')[-1]['payload']
+        for book in ('candidate', 'passive', 'cash', 'doubleCostCandidate', 'doubleCostPassive'):
+            self.assertEqual(score[book]['version'], E.LEGACY_VERSION)
+        dates = [row['date'] for row in later['observations'][-5:]]
+        matched = H._matched_reference(self.store, later, original['selectedModelId'], dates)
+        self.assertEqual(matched['version'], E.LEGACY_VERSION)
+        self.assertEqual(V.semantic_replay(self.store)['status'], 'matched')
+
+    def test_successor_needs_a_new_interval_even_if_local_date_advances(self):
+        first = A.freeze(self.store, packet(), allow_synthetic=True)
+        # Prior interval ends at 16:00 UTC on 24 February. A new date label
+        # and a later close cannot authorize an overlapping final bar.
+        for change in ({}, {'start': '2024-02-25T01:00:00+10:00', 'end': '2024-02-25T08:00:00+10:00',
+                            'availableAt': '2024-02-25T08:05:00+10:00'}):
+            data = packet()
+            data['observations'][-1].update(date='2024-02-25', **change)
+            with self.assertRaisesRegex(E.EconomicError, 'inspected-history-reuse'):
+                A.freeze(self.store, data, allow_synthetic=True)
+            # Rejected registration retains the input as usual, without a trial.
+            records = self.store.records()
+            self.assertEqual(records[-1]['kind'], 'input')
+            self.assertEqual(self.store.records('protocol'), [first])
+            trial = dict(first['payload'], inputId=records[-1]['id'], inputSha256=S.digest(data),
+                         comparisonCount=54, knownHistoryEnd='2024-02-25')
+            event = dict(kind='protocol', sequence=len(records), createdAt=records[-1]['createdAt'],
+                         previous=records[-1]['id'], payload=trial)
+            event['id'] = S.digest(event)
+            with self.assertRaisesRegex(E.EconomicError, 'inspected-history-reuse'):
+                V._replay(records+[event])
+        # The new local session can start exactly at the prior UTC end.
+        data['observations'][-1]['start'] = '2024-02-25T02:00:00+10:00'
+        second = A.freeze(self.store, data, allow_synthetic=True)
+        self.assertEqual(second['payload']['comparisonCount'], 54)
+        self.assertEqual(A.freeze(self.store, data, allow_synthetic=True), second)
+        self.assertEqual(len(self.store.records('protocol')), 2)
+
+    def test_changed_input_cannot_reuse_or_misstate_history_end(self):
+        original = A.freeze(self.store, packet(421), allow_synthetic=True)
+        with self.store.locked():
+            for length in (420, 421):
+                changed = packet(length)
+                changed['observations'][0]['volume'] += 1
+                digest = S.digest(changed)
+                source = self.store.append('input', {'packet': changed, 'sha256': digest})
+                end = changed['observations'][-1]['date']
+                trial = dict(original['payload'], inputId=source['id'], inputSha256=digest,
+                             comparisonCount=54, knownHistoryEnd=end)
+                with self.assertRaisesRegex(E.EconomicError, 'inspected-history-reuse'):
+                    self.store.append('protocol', trial)
+                with self.assertRaisesRegex(E.EconomicError, 'history-end-mismatch'):
+                    self.store.append('protocol', dict(trial, knownHistoryEnd='2099-12-31'))
+                with self.assertRaisesRegex(E.EconomicError, 'input-mismatch'):
+                    self.store.append('protocol', dict(trial, inputSha256='0'*64))
+        records = self.store.records()
+        event = dict(kind='protocol', sequence=len(records), createdAt=records[-1]['createdAt'],
+                     previous=records[-1]['id'], payload=trial)
+        event['id'] = S.digest(event)
+        A.write_once(self.store.root/f'event-{len(records):08d}.json', S.canonical(event))
+        with self.assertRaisesRegex(E.EconomicError, 'inspected-history-reuse'):
+            A.run_research(self.store, event['id'])
+        with self.assertRaisesRegex(E.EconomicError, 'inspected-history-reuse'):
+            V._replay(records+[event])
+
+    def test_invalid_marker_and_return_to_unmarked_protocol_rejected(self):
+        self.frozen()
+        records = self.store.records()
+        protocol = next(r for r in records if r['kind'] == 'protocol')
+        for invalid in (None, E.LEGACY_VERSION, 'unknown'):
+            bad = dict(protocol['payload'], accountingVersion=invalid)
+            with self.assertRaisesRegex(E.EconomicError, 'invalid-accounting-version'):
+                V._replay([records[0], dict(protocol, payload=bad)])
+        earlier = copy.deepcopy(protocol['payload'])
+        del earlier['accountingVersion']
+        with self.store.locked(), self.assertRaisesRegex(E.EconomicError, 'invalid-accounting-version'):
+            self.store.append('protocol', earlier)
+        event = dict(kind='protocol', sequence=len(records), createdAt=records[-1]['createdAt'],
+                     previous=records[-1]['id'], payload=earlier)
+        event['id'] = S.digest(event)
+        A.write_once(self.store.root/f'event-{len(records):08d}.json', S.canonical(event))
+        with self.assertRaisesRegex(E.EconomicError, 'accounting-rollback'):
+            self.store.records()
+        with self.assertRaisesRegex(E.EconomicError, 'accounting-rollback'):
+            V._replay(records+[event])
 
     def test_interrupted_complete_resume_and_retry_bytes(self):
         data=packet()

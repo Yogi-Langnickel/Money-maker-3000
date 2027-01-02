@@ -102,11 +102,13 @@ class DailyResearchTests(unittest.TestCase):
         self.assertEqual(result["modelDisposition"], "retained")
         self.assertEqual(result["checkpoints"][0]["completedPairs"], 1)
         self.assertEqual(result["shadow"]["qualifiedEconomicDecisions"], 0)
+        self.assertEqual(result["shadow"]["accountingVersion"], "economic-portfolio.v2")
         self.assertEqual(len(result["shadow"]["segments"]), 1)
         before = sorted(self.store.rglob("*"))
         replay, = self.run_cycle(True)["results"]
         self.assertEqual(before, sorted(self.store.rglob("*")))
         self.assertEqual(result["shadow"]["segments"], replay["shadow"]["segments"])
+        self.assertEqual(replay["shadow"]["accountingVersion"], "economic-portfolio.v2")
         self.assertEqual(result["forward"], replay["forward"])
         self.assertEqual(result["checkpoints"], replay["checkpoints"])
         self.assertNotIn("predecessor", replay)

@@ -1,11 +1,13 @@
 """Frozen long-only simulation accounting; no provider/account dependencies."""
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from decimal import Decimal, localcontext, DecimalException
 import math
 from .signal_toolkit import utc_timestamp
 
-VERSION = 'economic-portfolio.v1'
+LEGACY_VERSION = 'economic-portfolio.v1'
+VERSION = 'economic-portfolio.v2'
 POLICY = {'initialCash': 10000.0, 'reserveFraction': .2, 'maxExposure': .8,
           'lossStop': .1, 'drawdownStop': .15, 'costBps': 10.0,
           'probabilityThreshold': .55, 'cadenceObservations': 5}
@@ -57,14 +59,66 @@ def validate_rows(rows):
         prior = end
 
 
-def simulate(rows, forecasts, policy=None, *, passive=False):
+def _at_target(position, desired):
+    # Allow accumulated rounding in the last six of 40 decimal digits.
+    # Scale by notional so even a tiny initial buy or full exit survives.
+    return abs(position - desired) <= max(position, desired) * Decimal('1e-34')
+
+
+class _Actions:
+    """Schedule only at opens where the inputs to each action are available."""
+
+    def __init__(self, rows, forecasts, policy, initial, target):
+        self.opens = [utc_timestamp(row['start']) for row in rows]
+        self.peaks = [(0, initial)]
+        self.stop = len(rows) + 1
+        self.signals = {}
+        self.trims = set()
+        for signal in forecasts:
+            at = bisect_left(self.opens, utc_timestamp(signal['availableAt']))
+            weight = target if signal['probabilityUp'] >= policy['probabilityThreshold'] else Decimal(0)
+            # A cash signal takes precedence over an allocation at the same open.
+            self.signals[at] = min(weight, self.signals.get(at, target))
+
+    def at_open(self, index, target):
+        if index >= self.stop:
+            return Decimal(0), False
+        if index in self.signals:
+            return self.signals[index], False
+        if index in self.trims:
+            return target, True
+        return None, False
+
+    def observe(self, row, liquidation, excess, loss_limit, drawdown_limit):
+        at = bisect_left(self.opens, utc_timestamp(row['availableAt']))
+        if excess:
+            self.trims.add(at)
+        if liquidation <= loss_limit:
+            self.stop = min(self.stop, at)
+        # Each earlier close can serve as a peak only once available. The
+        # running highs increase in both first eligible open and value.
+        peaks = self.peaks
+        breach = bisect_left(peaks, drawdown_limit,
+                             key=lambda p: (p[1] - liquidation) / p[1])
+        if breach < len(peaks):
+            self.stop = min(self.stop, max(at, peaks[breach][0]))
+        # Insert an out-of-order high and discard later highs it dominates.
+        right = bisect_right(peaks, at, key=lambda p: p[0])
+        if liquidation > peaks[right-1][1]:
+            left = right-1 if peaks[right-1][0] == at else right
+            end = bisect_right(peaks, liquidation, key=lambda p: p[1])
+            peaks[left:end] = [(at, liquidation)]
+
+
+def simulate(rows, forecasts, policy=None, *, passive=False, version=VERSION):
     """Fill frozen forecasts at the first *later* bar open after availability.
 
-    Decision index -1 is allowed only for the passive comparison, whose first
-    open and final close match the candidate window. Stops observe close and
+    Decision index -1 represents a signal available by the first open.
+    Passive uses the same window without signals. Stops observe close and
     sell at the next executable open; the stop threshold is never a fill price.
     Equity is liquidation value throughout, so exit cost is consistently marked.
     """
+    require(version in (LEGACY_VERSION, VERSION), 'economic-invalid-accounting-version')
     policy = dict(POLICY) if policy is None else policy
     validate_policy(policy); validate_rows(rows)
     require(type(passive) is bool and type(forecasts) is list, 'economic-invalid-forecasts')
@@ -91,19 +145,28 @@ def simulate(rows, forecasts, policy=None, *, passive=False):
             fees = D(0); turnover = D(0); peak = initial; max_dd = D(0)
             stopped = False; pending = None; ledger = []; curve = []; exposure = D(0)
             lookup = {forecast['index']: forecast for forecast in forecasts}
-            if -1 in lookup:
+            actions = _Actions(rows, forecasts, policy, initial, target) if not passive and version == VERSION else None
+            if actions is None and -1 in lookup:
                 first = lookup[-1]
                 pending = (target if first['probabilityUp'] >= policy['probabilityThreshold'] else D(0), first['availableAt'])
             for index, row in enumerate(rows):
                 price = D(row['open'])
-                if passive and index == 0:
-                    pending = (target, None)
-                if pending is not None and (pending[1] is None or utc_timestamp(pending[1]) <= utc_timestamp(row['start'])):
+                weight, reduce_only = None, False
+                if actions is not None:
+                    weight, reduce_only = actions.at_open(index, target)
+                elif passive and index == 0:
+                    weight = target
+                elif pending is not None and utc_timestamp(pending[1]) <= utc_timestamp(row['start']):
                     weight = D(0) if stopped else pending[0]
+                if weight is not None:
                     equity = cash + quantity * price
                     position = quantity * price
                     # Exact fee-aware target weight; buys preserve the cash reserve.
-                    if weight * equity > position:
+                    if actions is not None and (_at_target(position, weight * equity)
+                                                or (reduce_only and weight * equity >= position)):
+                        # Skip decimal noise and any trim erased by an opening gap.
+                        gross = D(0)
+                    elif weight * equity > position:
                         gross = (weight * equity - position) / (1 + weight * cost)
                         gross = min(gross, cash / (1 + cost))
                         cash -= gross * (1 + cost); quantity += gross / price; side = 'buy'
@@ -124,16 +187,21 @@ def simulate(rows, forecasts, policy=None, *, passive=False):
                 checked(liquidation); checked(fees); checked(turnover)
                 peak = max(peak, liquidation); dd = (peak-liquidation)/peak; max_dd = max(max_dd, dd)
                 exposure += mark/(cash+mark) if mark else 0
-                if not passive and (liquidation <= initial*(1-D(policy['lossStop'])) or dd >= D(policy['drawdownStop'])):
-                    stopped = True
-                    pending = (D(0), row['availableAt'])
-                elif not passive and index in lookup:
-                    forecast = lookup[index]
-                    pending = (target if forecast['probabilityUp'] >= policy['probabilityThreshold'] else D(0), forecast['availableAt'])
-                if not passive and mark and mark/(cash+mark) > target and (pending is None or pending[0] > target):
-                    # Price drift can exceed the target intrabar. Rebalance only
-                    # at the next causal open; never rewrite the observed mark.
-                    pending = (target if not stopped else D(0), row['availableAt'])
+                if actions is not None:
+                    desired = target * (cash + mark)
+                    actions.observe(row, liquidation, mark > desired and not _at_target(mark, desired),
+                                    initial*(1-D(policy['lossStop'])), D(policy['drawdownStop']))
+                    stopped = actions.stop <= len(rows)
+                elif not passive:
+                    # Preserve the original single pending target for v1 replay.
+                    if liquidation <= initial*(1-D(policy['lossStop'])) or dd >= D(policy['drawdownStop']):
+                        stopped = True
+                        pending = (D(0), row['availableAt'])
+                    elif index in lookup:
+                        forecast = lookup[index]
+                        pending = (target if forecast['probabilityUp'] >= policy['probabilityThreshold'] else D(0), forecast['availableAt'])
+                    if mark and mark/(cash+mark) > target and pending is None:
+                        pending = (target if not stopped else D(0), row['availableAt'])
                 curve.append({'time': row['end'], 'simulatedLiquidationEquity': checked(liquidation),
                               'simulatedCash': checked(cash), 'simulatedQuantity': checked(quantity)})
             terminal = quantity > 0
@@ -144,7 +212,7 @@ def simulate(rows, forecasts, policy=None, *, passive=False):
                                'fill': rows[-1]['close'], 'notional': checked(gross), 'cost': checked(gross*cost),
                                'simulatedCash': checked(cash), 'simulatedQuantity': 0.0, 'roundTripClosed': True})
             final = checked(cash)
-            return {'version': VERSION, 'simulated': True, 'initialCash': float(initial), 'finalCash': final,
+            return {'version': version, 'simulated': True, 'initialCash': float(initial), 'finalCash': final,
                     'simulatedNetReturn': checked((cash-initial)/initial), 'simulatedMaxDrawdown': checked(max_dd),
                     'simulatedTurnover': checked(turnover/initial), 'simulatedMeanExposure': checked(exposure/D(len(rows))),
                     'simulatedCosts': checked(fees), 'terminalLiquidated': terminal, 'riskStopped': stopped,

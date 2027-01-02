@@ -17,7 +17,7 @@ import re
 import stat
 import tempfile
 
-from . import learning as L, research_cycle as R, signal_toolkit as S
+from . import economic_portfolio as economic, learning as L, research_cycle as R, signal_toolkit as S
 from .economic_portfolio import EconomicError, require, number, validate_rows, validate_policy, simulate, POLICY
 from .market_history import Bar
 
@@ -31,6 +31,42 @@ BOUNDARY = {'simulated': True, 'providerCalls': 'blocked', 'accountData': 'absen
 
 def now():
     return datetime.now(timezone.utc).isoformat(timespec='microseconds').replace('+00:00', 'Z')
+
+
+def accounting_version(protocol, *, previous=None):
+    """Only a journal's original unmarked protocol prefix uses v1."""
+    if 'accountingVersion' not in protocol:
+        require(previous != economic.VERSION, 'autonomous-accounting-rollback')
+        return economic.LEGACY_VERSION
+    require(protocol['accountingVersion'] == economic.VERSION, 'autonomous-invalid-accounting-version')
+    return economic.VERSION
+
+
+def require_new_history(protocol, prefix):
+    """Bind a new trial to a unique packet and an advancing observed end."""
+    inputs = {r['id']: r['payload'] for r in prefix if r['kind'] == 'input'}
+    require(type(protocol.get('inputId')) is str, 'autonomous-protocol-input-mismatch')
+    source = inputs.get(protocol['inputId'])
+    require(source is not None and type(source.get('packet')) is dict
+            and source.get('sha256') == protocol.get('inputSha256') == S.digest(source['packet']),
+            'autonomous-protocol-input-mismatch')
+    packet = source['packet']
+    require(not validate_packet(packet, allow_synthetic=True) and len(packet['observations']) >= 420,
+            'autonomous-ineligible-protocol-input')
+    last = packet['observations'][-1]
+    require(protocol.get('knownHistoryEnd') == last['date'], 'autonomous-protocol-history-end-mismatch')
+    for record in prefix:
+        if record['kind'] == 'protocol':
+            prior = record['payload']
+            require(prior['inputSha256'] != protocol['inputSha256'] and prior['knownHistoryEnd'] < last['date'],
+                    'autonomous-inspected-history-reuse-rejected')
+            if accounting_version(protocol) == economic.VERSION:
+                # Preserve v1 registrations. A v2 successor must finish on
+                # a new interval, even when local session dates are relabelled.
+                previous = inputs[prior['inputId']]['packet']['observations'][-1]
+                boundary = S.utc_timestamp(previous['end'])
+                require(S.utc_timestamp(last['start']) >= boundary and S.utc_timestamp(last['end']) > boundary,
+                        'autonomous-inspected-history-reuse-rejected')
 
 
 def private_directory(path, *, create=False):
@@ -178,6 +214,7 @@ class Store:
         if self._locked and self._cache is not None:
             return [record for record in self._cache if kind is None or record['kind'] == kind]
         result = []; previous = None; previous_time = None
+        accounting = None
         for sequence, path in enumerate(sorted(self.root.glob('event-*.json'))):
             value = L._json(private_read(path, 64*1024*1024,allow_producer_orphan=self._read_only))
             require(set(value) == {'sequence', 'previous', 'createdAt', 'kind', 'payload', 'id'}, 'autonomous-invalid-event')
@@ -185,6 +222,9 @@ class Store:
                     and value['previous'] == previous and value['kind'] in KINDS and type(value['payload']) is dict,
                     'autonomous-journal-integrity')
             require(value['id'] == S.digest({key: item for key, item in value.items() if key != 'id'}), 'autonomous-journal-digest')
+            if value['kind'] == 'protocol':
+                accounting = accounting_version(value['payload'], previous=accounting)
+                require_new_history(value['payload'], result)
             creation = S.utc_timestamp(value['createdAt'])
             require(previous_time is None or creation >= previous_time, 'autonomous-reversed-clock')
             previous_time = creation; previous = value['id']; result.append(value)
@@ -199,6 +239,9 @@ class Store:
         existing = [record for record in records if record['kind'] == kind and record['payload'] == payload]
         if existing:
             return existing[0]
+        if kind == 'protocol':
+            require(accounting_version(payload) == economic.VERSION, 'autonomous-invalid-accounting-version')
+            require_new_history(payload, records)
         creation = now()
         require(not records or S.utc_timestamp(creation) >= S.utc_timestamp(records[-1]['createdAt']), 'autonomous-reversed-clock')
         record = {'sequence': len(records), 'previous': records[-1]['id'] if records else None,
@@ -288,7 +331,8 @@ def freeze(store, packet, *, policy=None, allow_synthetic=False):
         require(9*(len(prior)+1)*(len(prior)+2) <= 300, 'autonomous-frozen-lifetime-comparison-budget-exhausted')
         require(packet['retention'] == store.retention, 'autonomous-retention-attestation-mismatch')
         train_end = int(len(rows)*.6)-1; selection_end = int(len(rows)*.8)-1
-        payload = {'version': VERSION, 'inputId': input_record['id'], 'inputSha256': S.digest(packet),
+        payload = {'version': VERSION, 'accountingVersion': economic.VERSION,
+                   'inputId': input_record['id'], 'inputSha256': S.digest(packet),
                    'symbol': packet['symbol'], 'currency': packet['interpretation']['currency'], 'source': packet['source'],
                    'classification': packet['classification'], 'policy': policy, 'strategy': STRATEGY,
                    'candidates': L.candidate_grid(STRATEGY), 'trainEnd': train_end, 'selectionEnd': selection_end,
@@ -337,9 +381,10 @@ def evaluate(model, packet, protocol, start, end, *, double_cost=False):
     policy = dict(protocol['policy'])
     if double_cost:
         policy['costBps'] *= 2
-    simulation = simulate(rows[start:end+1], forecasts, policy)
-    passive = simulate(rows[start:end+1], [], policy, passive=True)
-    cash = simulate(rows[start:end+1], [], policy)
+    version = accounting_version(protocol)
+    simulation = simulate(rows[start:end+1], forecasts, policy, version=version)
+    passive = simulate(rows[start:end+1], [], policy, passive=True, version=version)
+    cash = simulate(rows[start:end+1], [], policy, version=version)
     paired = []
     for index in range(protocol['blockLength'], len(simulation['equity']), protocol['blockLength']):
         left, right = simulation['equity'][index-protocol['blockLength']], simulation['equity'][index]

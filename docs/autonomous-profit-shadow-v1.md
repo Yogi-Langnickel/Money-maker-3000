@@ -88,10 +88,34 @@ Only predefined strategy models and immutable data enter this pipeline.
 A signal fills at a later eligible open after its durable availability. Cash,
 quantity, fees, turnover and liquidation equity use checked Decimal accounting.
 Cash reserve is a fraction of post-fee equity at rebalance. Positive price drift
-can exceed target exposure between observations; a corrective reduction fills
-at the next causal open. A cash signal or risk exit takes priority over that
-correction. Loss/drawdown thresholds observe completed close and sell at the next
-open, including adverse gaps. They are never magical stop-price fills.
+can push exposure above target between observations. At the next eligible open,
+reduce only the remaining excess. If exposure is back at or below target the
+correction expires. An explicit allocation signal can still buy. A cash signal
+or risk exit takes priority over a correction. Loss and drawdown stops use
+completed closes. Sell at the first open after the stop becomes available,
+including adverse gaps. Later breaches and allocation signals cannot postpone
+that exit or reopen the position.
+
+Version 2 treats position and target notionals within a relative difference
+of `1e-34` as equal at both close and open. This allows for rounding in the
+last six of 40 decimal digits without imposing a minimum trade size.
+
+When observations arrive out of order, a drawdown needs both an earlier
+peak and the later low. Both values must be available by the open. Each
+action waits for its own inputs. At a shared open, a confirmed stop takes
+priority, then cash, then an explicit allocation, then a drift reduction.
+
+New protocols freeze `accountingVersion` as `economic-portfolio.v2`. Each model
+uses its own protocol for development, holdout, prospective scoring and
+matched reference comparisons. Earlier unmarked protocols retain the original
+v1 behavior on retry and replay, including the [drift and delayed exit defects](incidents/2027-01-02-drift-correction.md).
+Preserve those records. The first v2 registration ends the unmarked prefix.
+Current writers reject new unmarked protocols. An exact retry returns the
+original registration. Every successor needs a distinct input digest and a
+strictly later final observation date. The last bar of a v2 successor must
+start at or after every earlier registered final bar's end and finish later.
+The writer, reader and replay verifier compare the recorded UTC instants
+independently of local date labels, including across accounting versions.
 
 Candidate, cash and passive books share currency, initial capital, window and
 fee rules. Passive buys once at the first window open with the same initial

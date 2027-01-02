@@ -36,6 +36,7 @@ def semantic_replay(store, *, collector_root=None):
 
 def _replay(records):
     protocols = {}; inputs = {}; models = {}; trial_results = {}; completed = {}; decisions = {}
+    accounting = None
     for index, record in enumerate(records):
         kind = record['kind']; value = record['payload']; view = PrefixView(records[:index])
         if kind == 'input':
@@ -51,20 +52,23 @@ def _replay(records):
             keys = {'version', 'inputId', 'inputSha256', 'symbol', 'currency', 'source', 'classification', 'policy', 'strategy', 'candidates',
                     'trainEnd', 'selectionEnd', 'knownHistoryEnd', 'horizon', 'blockLength', 'minimumBlocks', 'minimumRoundTrips',
                     'alpha', 'comparisonCount', 'selectionRule', 'holdoutRule', 'confirmationRule', 'boundary'}
+            accounting = A.accounting_version(value, previous=accounting)
+            if 'accountingVersion' in value:
+                keys.add('accountingVersion')
             require(set(value) == keys and value['inputId'] in inputs, 'replay-protocol-schema')
+            A.require_new_history(value, records[:index])
             packet = inputs[value['inputId']]; rows = packet['observations']; validate_policy(value['policy'])
             require(value['version'] == A.VERSION and value['strategy'] == A.STRATEGY and value['candidates'] == L.candidate_grid(A.STRATEGY)
-                    and value['inputSha256'] == S.digest(packet) and value['symbol'] == packet['symbol'] and value['source'] == packet['source']
+                    and value['symbol'] == packet['symbol'] and value['source'] == packet['source']
                     and value['currency'] == packet['interpretation']['currency'] and value['classification'] == packet['classification']
                     and value['trainEnd'] == int(len(rows)*.6)-1 and value['selectionEnd'] == int(len(rows)*.8)-1
-                    and value['knownHistoryEnd'] == rows[-1]['date'] and value['horizon'] == 5 and value['blockLength'] == 5
+                    and value['horizon'] == 5 and value['blockLength'] == 5
                     and value['minimumBlocks'] == 20 and value['minimumRoundTrips'] == 10 and value['alpha'] == .05
                     and value['selectionRule'] == 'greatest-development-net-return-minus-matched-passive; tie-lowest-index'
                     and value['holdoutRule'] == 'selected-candidate-only; reject-or-insufficient; no-retune'
                     and value['confirmationRule'] == 'first-105-prospective-observations-fixed; revisions-only; three-economic-comparisons'
                     and value['comparisonCount'] == 9*(len(protocols)+1)*(len(protocols)+2) and value['boundary'] == A.BOUNDARY,
                     'replay-frozen-protocol-drift')
-            require(not A.validate_packet(packet, allow_synthetic=True), 'replay-ineligible-protocol')
             protocols[record['id']] = value
         elif kind == 'model':
             require(set(value) == {'protocolId', 'candidateIndex', 'model'} and value['protocolId'] in protocols, 'replay-model-schema')
